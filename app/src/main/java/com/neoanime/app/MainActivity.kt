@@ -4,19 +4,24 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -27,15 +32,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -44,13 +53,13 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val IceGlass = Color(0xFFA5F3FC)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            LiquidGlassAnimeApp()
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                KuroStreamApp()
+            }
         }
     }
 }
@@ -60,39 +69,59 @@ private fun loadLocalFavorites(ctx: Context): List<AnimeItem> {
     val arr = JSONArray(sp.getString("favs", "[]") ?: "[]")
     return (0 until arr.length()).map { i ->
         val o = arr.getJSONObject(i)
-        AnimeItem(o.optString("url"), o.optString("title"), o.optString("poster"))
+        AnimeItem(
+            url = o.optString("url"),
+            title = o.optString("title"),
+            poster = o.optString("poster"),
+            score = o.optString("score", ""),
+            year = o.optString("year", "")
+        )
     }
 }
 
-private fun toggleLocalFavorite(ctx: Context, item: AnimeItem): List<AnimeItem> {
+private fun saveLocalFavorites(ctx: Context, list: List<AnimeItem>) {
     val sp = ctx.getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE)
-    val list = loadLocalFavorites(ctx).toMutableList()
-    if (list.any { it.url == item.url }) list.removeAll { it.url == item.url } else list.add(0, item)
     val arr = JSONArray()
-    list.forEach { arr.put(JSONObject().put("url", it.url).put("title", it.title).put("poster", it.poster)) }
+    list.forEach {
+        arr.put(
+            JSONObject()
+                .put("url", it.url)
+                .put("title", it.title)
+                .put("poster", it.poster)
+                .put("score", it.score)
+                .put("year", it.year)
+        )
+    }
     sp.edit().putString("favs", arr.toString()).apply()
-    return list
 }
 
 @Composable
-fun LiquidGlassAnimeApp() {
+fun KuroStreamApp() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE) }
 
-    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", true)) }
-    var accentIdx by remember { mutableIntStateOf(prefs.getInt("accent_idx", 0)) }
-    val accentColors = listOf(Color(0xFFE85D0C), Color(0xFF1D4FD7), Color(0xFF00806F), Color(0xFFD6336C))
-    val accentColor = accentColors.getOrElse(accentIdx) { accentColors[0] }
+    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
+    val primary = Color(0xFFC81047)
+    val bgColor = if (darkMode) Color(0xFF0E1016) else Color(0xFFF7F8FA)
+    val cardBg = if (darkMode) Color(0xFF191C26) else Color(0xFFFFFFFF)
+    val inputBg = if (darkMode) Color(0xFF232735) else Color(0xFFF0F1F5)
+    val borderColor = if (darkMode) Color(0xFF2D3244) else Color(0xFFE5E7EB)
+    val textMain = if (darkMode) Color(0xFFF5F6FA) else Color(0xFF1A1D26)
+    val textSub = if (darkMode) Color(0xFF9CA3AF) else Color(0xFF6B7280)
 
-    var activeTab by remember { mutableIntStateOf(0) } // 0: خانه, 1: جستجو, 2: لیست من, 3: حساب و تنظیمات
-    var librarySubTab by remember { mutableIntStateOf(0) } // 0: علاقه‌مندی‌ها, 1: تاریخچه
+    // تب‌های پایین (راست به چپ): 0=پروفایل, 1=جستجو, 2=خانه, 3=لیست من, 4=تنظیمات
+    var activeTab by remember { mutableIntStateOf(2) }
+    var advancedSearchMode by remember { mutableStateOf(false) }
+    var myListTab by remember { mutableIntStateOf(0) } // 0: انیمه، 1: تاریخچه
 
     var authToken by remember { mutableStateOf(prefs.getString("auth_token", "") ?: "") }
     var userProfile by remember { mutableStateOf<UserProfile?>(null) }
+    var showAuthDialog by remember { mutableStateOf(false) }
+    var pendingAnime by remember { mutableStateOf<AnimeItem?>(null) }
     var emailInput by remember { mutableStateOf("") }
     var passInput by remember { mutableStateOf("") }
-    var isRegisterMode by remember { mutableStateOf(false) }
+    var isRegisterMode by remember { mutableStateOf(true) }
     var authMsg by remember { mutableStateOf<String?>(null) }
     var authLoading by remember { mutableStateOf(false) }
 
@@ -101,29 +130,34 @@ fun LiquidGlassAnimeApp() {
     var syncError by remember { mutableStateOf<String?>(null) }
     var showNotice by remember { mutableStateOf(false) }
 
-    var items by remember { mutableStateOf<List<AnimeItem>>(emptyList()) }
+    var homeCatalog by remember { mutableStateOf(HomeCatalog(emptyList(), emptyList(), emptyList())) }
+    var searchResults by remember { mutableStateOf<List<AnimeItem>>(emptyList()) }
     var favorites by remember { mutableStateOf(loadLocalFavorites(ctx)) }
     var history by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
+    var myListFilterText by remember { mutableStateOf("") }
 
+    // فیلترهای جستجوی پیشرفته
     var searchQuery by remember { mutableStateOf("") }
-    var selectedGenre by remember { mutableStateOf("") }
-    var selectedStatus by remember { mutableStateOf("") }
-    var selectedType by remember { mutableStateOf("") }
-    var selectedSort by remember { mutableStateOf("") }
+    var selGenre by remember { mutableStateOf("" to "همه ژانرها") }
+    var selStatus by remember { mutableStateOf("" to "همه وضعیت‌ها") }
+    var selType by remember { mutableStateOf("" to "همه نوع‌ها") }
+    var selScore by remember { mutableStateOf("" to "همه امتیازها") }
+    var selRating by remember { mutableStateOf("" to "همه رده‌ها") }
+    var selYear by remember { mutableStateOf("" to "همه سال‌ها") }
+    var selOrder by remember { mutableStateOf("popularity" to "محبوب‌ترین") }
 
     var loading by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var searchEmptyMsg by remember { mutableStateOf<String?>(null) }
     var selectedDetail by remember { mutableStateOf<AnimeDetail?>(null) }
 
-    val bgBrush = if (darkMode) {
-        Brush.linearGradient(listOf(Color(0xFF1A1420), Color(0xFF0D1626), Color(0xFF101C22)))
-    } else {
-        Brush.linearGradient(listOf(Color(0xFFF6E9DC), Color(0xFFDFE9FB), Color(0xFFF3DFE9)))
+    BackHandler(enabled = showAuthDialog || selectedDetail != null || advancedSearchMode || activeTab != 2) {
+        when {
+            showAuthDialog -> { showAuthDialog = false; pendingAnime = null }
+            selectedDetail != null -> selectedDetail = null
+            advancedSearchMode -> advancedSearchMode = false
+            activeTab != 2 -> activeTab = 2
+        }
     }
-    val glassBg = if (darkMode) Color(0xFF182130).copy(alpha = 0.78f) else Color(0xFFFFFFFF).copy(alpha = 0.72f)
-    val glassBorder = if (darkMode) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.65f)
-    val textMain = if (darkMode) Color(0xFFF2F6FC) else Color(0xFF13202F)
-    val textSub = if (darkMode) Color(0xFFC6D2E2) else Color(0xFF3C4C5F)
 
     fun refreshCloudLibrary(tok: String) {
         if (tok.isBlank()) return
@@ -132,47 +166,58 @@ fun LiquidGlassAnimeApp() {
                 userProfile = AuthApi.me(tok)
                 val lib = AuthApi.fetchLibrary(tok)
                 favorites = lib.favorites
+                saveLocalFavorites(ctx, lib.favorites)
                 history = lib.history
             } catch (_: Exception) {
             }
         }
     }
 
-    fun loadHome() {
+    fun openAnime(item: AnimeItem) {
+        if (authToken.isBlank()) {
+            pendingAnime = item
+            showAuthDialog = true
+            return
+        }
         scope.launch {
             loading = true
-            errorMsg = null
             try {
-                items = AnimeScraper.getHomeSilentFailover()
+                selectedDetail = AnimeScraper.getAnimeDetailWithEpisodes(item)
             } catch (e: Exception) {
-                errorMsg = "دریافت انیمه‌ها ناموفق بود: ${e.message}"
+                Toast.makeText(ctx, "خطا در باز کردن انیمه: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
                 loading = false
             }
         }
     }
 
-    fun runSearch() {
+    fun executeSearch() {
         scope.launch {
             loading = true
-            errorMsg = null
+            searchEmptyMsg = null
+            advancedSearchMode = false
             try {
-                items = AnimeScraper.searchAdvancedSilentFailover(
+                val res = AnimeScraper.searchJikanAdvanced(
                     query = searchQuery,
-                    genre = selectedGenre,
-                    status = selectedStatus,
-                    type = selectedType,
-                    sort = selectedSort
+                    genreId = selGenre.first,
+                    status = selStatus.first,
+                    type = selType.first,
+                    minScore = selScore.first,
+                    rating = selRating.first,
+                    year = selYear.first,
+                    orderBy = selOrder.first
                 )
+                searchResults = res
+                if (res.isEmpty()) searchEmptyMsg = "انیمه‌ای با این مشخصات پیدا نشد."
             } catch (e: Exception) {
-                errorMsg = "جستجو ناموفق بود: ${e.message}"
+                searchEmptyMsg = "خطا در جستجو: ${e.message}"
             } finally {
                 loading = false
             }
         }
     }
 
-    fun syncBoot() {
+    fun boot() {
         scope.launch {
             syncLoading = true
             syncError = null
@@ -181,9 +226,7 @@ fun LiquidGlassAnimeApp() {
                 liveConfig = cfg
                 if (cfg.noticeEnabled && cfg.noticeText.isNotBlank()) showNotice = true
                 if (authToken.isNotBlank()) refreshCloudLibrary(authToken)
-                if (!cfg.maintenanceMode && !(cfg.forceUpdate && cfg.latestVersion > RemoteConfig.CURRENT_VERSION_CODE)) {
-                    loadHome()
-                }
+                homeCatalog = AnimeScraper.fetchHomeCatalog()
             } catch (e: Exception) {
                 syncError = "خطا در اتصال به سرور: ${e.message}"
             } finally {
@@ -192,31 +235,84 @@ fun LiquidGlassAnimeApp() {
         }
     }
 
-    LaunchedEffect(Unit) { syncBoot() }
+    LaunchedEffect(Unit) { boot() }
 
-    Box(modifier = Modifier.fillMaxSize().background(bgBrush)) {
-        Box(
-            modifier = Modifier
-                .size(280.dp)
-                .offset(x = (-70).dp, y = (-60).dp)
-                .clip(CircleShape)
-                .background(accentColor.copy(alpha = if (darkMode) 0.25f else 0.32f))
-        )
-        Box(
-            modifier = Modifier
-                .size(300.dp)
-                .align(Alignment.TopEnd)
-                .offset(x = 90.dp, y = 110.dp)
-                .clip(CircleShape)
-                .background(IceGlass.copy(alpha = if (darkMode) 0.22f else 0.35f))
-        )
+    Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
+        // پاپ‌آپ ثبت‌نام و ورود با جیمیل
+        if (showAuthDialog) {
+            AlertDialog(
+                onDismissRequest = { showAuthDialog = false; pendingAnime = null },
+                containerColor = cardBg,
+                title = {
+                    Text(if (isRegisterMode) "ساخت حساب کاربری" else "ورود به حساب", color = primary, fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Column {
+                        Text("برای تماشای انیمه‌ها و ذخیره لیست من با جیمیل وارد شوید.", color = textSub, fontSize = 12.5.sp)
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = emailInput,
+                            onValueChange = { emailInput = it },
+                            label = { Text("جیمیل") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = passInput,
+                            onValueChange = { passInput = it },
+                            label = { Text("رمز عبور (حداقل ۶ کاراکتر)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (authMsg != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(authMsg!!, color = primary, fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !authLoading,
+                        onClick = {
+                            scope.launch {
+                                authLoading = true
+                                authMsg = null
+                                try {
+                                    val (tok, prof) = if (isRegisterMode) AuthApi.register(emailInput, passInput) else AuthApi.login(emailInput, passInput)
+                                    prefs.edit().putString("auth_token", tok).apply()
+                                    authToken = tok
+                                    userProfile = prof
+                                    showAuthDialog = false
+                                    refreshCloudLibrary(tok)
+                                    val target = pendingAnime
+                                    pendingAnime = null
+                                    if (target != null) openAnime(target)
+                                } catch (e: Exception) {
+                                    authMsg = e.message
+                                } finally {
+                                    authLoading = false
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = primary)
+                    ) { Text(if (isRegisterMode) "ثبت‌نام" else "ورود", color = Color.White) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { isRegisterMode = !isRegisterMode; authMsg = null }) {
+                        Text(if (isRegisterMode) "حساب دارم" else "ثبت‌نام جدید", color = textMain)
+                    }
+                }
+            )
+        }
 
         if (syncLoading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("KUROSTREAM", color = textMain, fontSize = 28.sp, fontWeight = FontWeight.Black)
+                    Text("KuroStream", color = primary, fontSize = 26.sp, fontWeight = FontWeight.Black)
                     Spacer(Modifier.height(14.dp))
-                    CircularProgressIndicator(color = accentColor)
+                    CircularProgressIndicator(color = primary)
                 }
             }
             return@Box
@@ -224,13 +320,10 @@ fun LiquidGlassAnimeApp() {
 
         if (syncError != null || liveConfig == null) {
             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Column(
-                    modifier = Modifier.clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(syncError ?: "خطا", color = textMain, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(14.dp))
-                    Button(onClick = { syncBoot() }, colors = ButtonDefaults.buttonColors(containerColor = accentColor)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(syncError ?: "خطا در اتصال", color = textMain, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { boot() }, colors = ButtonDefaults.buttonColors(containerColor = primary)) {
                         Text("تلاش مجدد", color = Color.White)
                     }
                 }
@@ -242,31 +335,7 @@ fun LiquidGlassAnimeApp() {
 
         if (cfg.maintenanceMode) {
             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Column(
-                    modifier = Modifier.clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("حالت تعمیرات", color = accentColor, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(10.dp))
-                    Text(cfg.maintenanceMessage, color = textMain, textAlign = TextAlign.Center)
-                }
-            }
-            return@Box
-        }
-
-        if (cfg.forceUpdate && cfg.latestVersion > RemoteConfig.CURRENT_VERSION_CODE) {
-            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Column(
-                    modifier = Modifier.clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("نسخه جدید منتشر شد", color = accentColor, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = { if (cfg.updateUrl.startsWith("http")) ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cfg.updateUrl))) },
-                        colors = ButtonDefaults.buttonColors(containerColor = accentColor)
-                    ) { Text("دانلود نسخه جدید", color = Color.White) }
-                }
+                Text(cfg.maintenanceMessage, color = textMain, textAlign = TextAlign.Center, fontSize = 16.sp)
             }
             return@Box
         }
@@ -274,344 +343,371 @@ fun LiquidGlassAnimeApp() {
         if (showNotice) {
             AlertDialog(
                 onDismissRequest = { showNotice = false },
-                containerColor = glassBg,
-                title = { Text(cfg.noticeTitle, color = accentColor, fontWeight = FontWeight.Bold) },
+                containerColor = cardBg,
+                title = { Text(cfg.noticeTitle, color = primary, fontWeight = FontWeight.Bold) },
                 text = { Text(cfg.noticeText, color = textMain) },
                 confirmButton = {
-                    Button(onClick = { showNotice = false }, colors = ButtonDefaults.buttonColors(containerColor = accentColor)) {
+                    Button(onClick = { showNotice = false }, colors = ButtonDefaults.buttonColors(containerColor = primary)) {
                         Text("باشه", color = Color.White)
                     }
                 }
             )
         }
 
+        // صفحه جزئیات انیمه و لیست قسمت‌ها
         val detail = selectedDetail
         if (detail != null) {
             val isFav = favorites.any { it.url == detail.url }
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(14.dp)
-            ) {
+            Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(10.dp),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { selectedDetail = null }) { Icon(Icons.Default.ArrowBack, contentDescription = null, tint = textMain) }
+                    IconButton(onClick = { selectedDetail = null }) { Icon(Icons.Default.ArrowForward, contentDescription = null, tint = textMain) }
                     Text(detail.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     IconButton(onClick = {
-                        val animeItem = AnimeItem(detail.url, detail.title, detail.poster)
-                        if (authToken.isNotBlank()) {
-                            scope.launch {
-                                try {
-                                    AuthApi.toggleFavorite(authToken, animeItem)
-                                    refreshCloudLibrary(authToken)
-                                } catch (_: Exception) {
-                                    favorites = toggleLocalFavorite(ctx, animeItem)
-                                }
-                            }
+                        val animeItem = AnimeItem(detail.url, detail.title, detail.poster, detail.score, "", detail.year)
+                        val updated = favorites.toMutableList()
+                        val added = if (updated.any { it.url == detail.url }) {
+                            updated.removeAll { it.url == detail.url }; false
                         } else {
-                            favorites = toggleLocalFavorite(ctx, animeItem)
+                            updated.add(0, animeItem); true
+                        }
+                        favorites = updated
+                        saveLocalFavorites(ctx, updated)
+                        Toast.makeText(ctx, if (added) "به لیست من اضافه شد" else "از لیست من حذف شد", Toast.LENGTH_SHORT).show()
+                        if (authToken.isNotBlank()) {
+                            scope.launch { try { AuthApi.toggleFavorite(authToken, animeItem) } catch (_: Exception) {} }
                         }
                     }) {
-                        Icon(if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder, contentDescription = null, tint = accentColor)
+                        Icon(if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder, contentDescription = null, tint = primary)
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(24.dp)).padding(12.dp)) {
+                Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(12.dp)) {
                     AsyncImage(
                         model = ImageRequest.Builder(ctx).data(detail.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
                         contentDescription = detail.title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.width(110.dp).height(160.dp).clip(RoundedCornerShape(16.dp))
+                        modifier = Modifier.width(110.dp).height(160.dp).clip(RoundedCornerShape(12.dp))
                     )
                     Spacer(Modifier.width(12.dp))
-                    Text(detail.description.ifBlank { "لیست کامل قسمت‌ها آماده پخش است." }, color = textSub, fontSize = 13.sp)
+                    Column {
+                        if (detail.score.isNotBlank()) {
+                            Text("★ ${detail.score}  |  ${detail.year}", color = primary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Spacer(Modifier.height(6.dp))
+                        }
+                        Text(detail.description, color = textSub, fontSize = 12.5.sp, maxLines = 7, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Spacer(Modifier.height(14.dp))
-                Text("همه قسمت‌ها (${detail.episodes.size})", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(16.dp))
+                Text("قسمت‌ها (${detail.episodes.size})", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(8.dp))
-                detail.episodes.forEach { ep ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(glassBg)
-                            .border(1.dp, glassBorder, RoundedCornerShape(18.dp))
-                            .clickable {
-                                if (authToken.isNotBlank()) {
-                                    scope.launch {
-                                        AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
-                                        refreshCloudLibrary(authToken)
+                if (detail.episodes.isEmpty()) {
+                    Text("هنوز قسمتی روی سرورهای منبع برای این انیمه پیدا نشد.", color = textSub, fontSize = 13.sp)
+                } else {
+                    detail.episodes.forEach { ep ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(cardBg)
+                                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    if (authToken.isNotBlank()) {
+                                        scope.launch {
+                                            AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
+                                            refreshCloudLibrary(authToken)
+                                        }
                                     }
+                                    val intent = Intent(ctx, PlayerActivity::class.java).apply {
+                                        putExtra("ep_url", ep.url)
+                                        putExtra("title", "${detail.title} Ep ${ep.number}")
+                                        putExtra("subtitles_enabled", cfg.subtitlesEnabled)
+                                    }
+                                    ctx.startActivity(intent)
                                 }
-                                val intent = Intent(ctx, PlayerActivity::class.java).apply {
-                                    putExtra("ep_url", ep.url)
-                                    putExtra("title", "${detail.title} Ep ${ep.number}")
-                                    putExtra("subtitles_enabled", cfg.subtitlesEnabled)
-                                }
-                                ctx.startActivity(intent)
-                            }
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("قسمت ${ep.number}", color = textMain, fontWeight = FontWeight.SemiBold)
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = accentColor)
+                                .padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("قسمت ${ep.number}", color = textMain, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = primary)
+                        }
                     }
                 }
             }
             return@Box
         }
 
-        Column(modifier = Modifier.fillMaxSize().padding(bottom = 86.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(glassBg)
-                    .border(1.dp, glassBorder, RoundedCornerShape(28.dp))
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text("KUROSTREAM", color = textMain, fontWeight = FontWeight.Black, fontSize = 18.sp)
-                    Text(
-                        when (activeTab) {
-                            0 -> "خانه · همه انیمه‌ها"
-                            1 -> "جستجوی پیشرفته و فیلتر"
-                            2 -> "لیست من و تاریخچه"
-                            else -> if (userProfile != null) userProfile!!.email else "حساب کاربری و تنظیمات"
-                        },
-                        color = textSub,
-                        fontSize = 11.5.sp
-                    )
-                }
-                if (userProfile?.isVip == true) {
-                    Text(
-                        "★ VIP",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(99.dp)).background(accentColor).padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                } else {
-                    IconButton(onClick = { syncBoot() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, tint = textMain)
-                    }
-                }
-            }
-
+        // محتوای اصلی تب‌ها
+        Column(modifier = Modifier.fillMaxSize().padding(bottom = 68.dp)) {
             when (activeTab) {
-                0, 1 -> {
-                    if (activeTab == 1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = { Text("نام انیمه...", color = textSub) },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { runSearch() }),
-                                shape = RoundedCornerShape(24.dp),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            FloatingActionButton(
-                                onClick = { runSearch() },
-                                containerColor = accentColor,
-                                contentColor = Color.White
-                            ) { Icon(Icons.Default.Search, contentDescription = null) }
-                        }
-
-                        // فیلترهای ژانر، وضعیت، نوع و مرتب‌سازی
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf("" to "همه ژانرها", "action" to "اکشن", "fantasy" to "فانتزی", "isekai" to "ایسکای", "sci-fi" to "علمی‌تخیلی", "romance" to "عاشقانه").forEach { (k, label) ->
-                                FilterChip(
-                                    selected = selectedGenre == k,
-                                    onClick = { selectedGenre = k; runSearch() },
-                                    label = { Text(label, fontSize = 11.5.sp) }
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf("" to "همه وضعیت‌ها", "ongoing" to "در حال پخش", "completed" to "پایان‌یافته").forEach { (k, label) ->
-                                FilterChip(
-                                    selected = selectedStatus == k,
-                                    onClick = { selectedStatus = k; runSearch() },
-                                    label = { Text(label, fontSize = 11.5.sp) }
-                                )
-                            }
-                            listOf("" to "همه نوع‌ها", "tv" to "سریالی", "movie" to "سینمایی").forEach { (k, label) ->
-                                FilterChip(
-                                    selected = selectedType == k,
-                                    onClick = { selectedType = k; runSearch() },
-                                    label = { Text(label, fontSize = 11.5.sp) }
-                                )
-                            }
-                            listOf("" to "پیش‌فرض", "recently_updated" to "جدیدترین", "most_viewed" to "پربازدید").forEach { (k, label) ->
-                                FilterChip(
-                                    selected = selectedSort == k,
-                                    onClick = { selectedSort = k; runSearch() },
-                                    label = { Text(label, fontSize = 11.5.sp) }
-                                )
-                            }
-                        }
-                    }
-
-                    if (loading) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = accentColor)
-                        }
-                    } else if (errorMsg != null) {
-                        Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-                            Text(errorMsg!!, color = textSub, textAlign = TextAlign.Center)
-                        }
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(2),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            items(items) { anime ->
-                                Column(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(22.dp))
-                                        .background(glassBg)
-                                        .border(1.dp, glassBorder, RoundedCornerShape(22.dp))
-                                        .clickable {
-                                            scope.launch {
-                                                loading = true
-                                                try { selectedDetail = AnimeScraper.getDetails(anime.url) }
-                                                finally { loading = false }
-                                            }
-                                        }
-                                ) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(),
-                                        contentDescription = anime.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxWidth().height(210.dp)
-                                    )
-                                    Text(
-                                        anime.title,
-                                        color = textMain,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
+                // ==================== تب خانه ====================
                 2 -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.fillMaxWidth().background(cardBg).padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Button(
-                            onClick = { librarySubTab = 0 },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (librarySubTab == 0) accentColor else glassBg),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("علاقه‌مندی‌ها (${favorites.size})", color = if (librarySubTab == 0) Color.White else textMain) }
-                        Button(
-                            onClick = { librarySubTab = 1 },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (librarySubTab == 1) accentColor else glassBg),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("تاریخچه (${history.size})", color = if (librarySubTab == 1) Color.White else textMain) }
+                        IconButton(onClick = { boot() }) { Icon(Icons.Default.Refresh, contentDescription = null, tint = textMain) }
+                        Text("KuroStream", color = primary, fontWeight = FontWeight.Black, fontSize = 19.sp)
+                        IconButton(onClick = { showNotice = true }) { Icon(Icons.Default.Notifications, contentDescription = null, tint = primary) }
                     }
+                    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 10.dp)) {
+                        AnimeCarouselSection("جدیدترین و در حال پخش", homeCatalog.airing, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
+                        Spacer(Modifier.height(18.dp))
+                        AnimeCarouselSection("برترین انیمه‌های فصل", homeCatalog.seasonal, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
+                        Spacer(Modifier.height(18.dp))
+                        AnimeCarouselSection("محبوب‌ترین انیمه‌ها", homeCatalog.popular, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
+                    }
+                }
 
-                    if (librarySubTab == 0) {
-                        if (favorites.isEmpty()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("لیست علاقه‌مندی‌ها خالی است.", color = textSub)
+                // ==================== تب جستجو و جستجوی پیشرفته ====================
+                1 -> {
+                    if (advancedSearchMode) {
+                        // صفحه جستجوی پیشرفته (مشابه عکس انیمه گیت)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().background(cardBg).padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            IconButton(onClick = { advancedSearchMode = false }) { Icon(Icons.Default.ArrowForward, contentDescription = null, tint = textMain) }
+                            Text("جستجوی پیشرفته", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Spacer(Modifier.width(40.dp))
+                        }
+                        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
+                            CompactSearchBox(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = "عنوان انیمه ...",
+                                inputBg = cardBg,
+                                borderColor = borderColor,
+                                textMain = textMain,
+                                textSub = textSub,
+                                onSearch = { executeSearch() }
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Text("فیلترهای خود را انتخاب کنید.", color = textSub, fontSize = 12.5.sp)
+                            Spacer(Modifier.height(10.dp))
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FilterDropdownCard(
+                                    label = "ژانرها",
+                                    selectedText = selGenre.second,
+                                    icon = Icons.Default.GridView,
+                                    options = listOf("" to "همه ژانرها", "1" to "اکشن", "10" to "فانتزی", "62" to "ایسکای", "24" to "علمی‌تخیلی", "22" to "عاشقانه", "4" to "کمدی", "8" to "درام", "14" to "ترسناک", "30" to "ورزشی"),
+                                    onSelect = { selGenre = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterDropdownCard(
+                                    label = "وضعیت",
+                                    selectedText = selStatus.second,
+                                    icon = Icons.Default.Visibility,
+                                    options = listOf("" to "همه وضعیت‌ها", "airing" to "در حال پخش", "complete" to "پایان‌یافته", "upcoming" to "به‌زودی"),
+                                    onSelect = { selStatus = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
-                        } else {
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(2),
-                                contentPadding = PaddingValues(12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FilterDropdownCard(
+                                    label = "نوع",
+                                    selectedText = selType.second,
+                                    icon = Icons.Default.Tv,
+                                    options = listOf("" to "همه نوع‌ها", "tv" to "سریالی (TV)", "movie" to "سینمایی", "ova" to "OVA", "ona" to "ONA"),
+                                    onSelect = { selType = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterDropdownCard(
+                                    label = "امتیاز",
+                                    selectedText = selScore.second,
+                                    icon = Icons.Default.Star,
+                                    options = listOf("" to "همه امتیازها", "8" to "بالای ۸", "7" to "بالای ۷", "6" to "بالای ۶"),
+                                    onSelect = { selScore = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FilterDropdownCard(
+                                    label = "رده سنی",
+                                    selectedText = selRating.second,
+                                    icon = Icons.Default.Group,
+                                    options = listOf("" to "همه رده‌ها", "pg13" to "+13", "r17" to "+17", "pg" to "کودک"),
+                                    onSelect = { selRating = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterDropdownCard(
+                                    label = "سال",
+                                    selectedText = selYear.second,
+                                    icon = Icons.Default.DateRange,
+                                    options = listOf("" to "همه سال‌ها", "2026" to "2026", "2025" to "2025", "2024" to "2024", "2023" to "2023", "2022" to "2022", "2020" to "2020"),
+                                    onSelect = { selYear = it },
+                                    cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            FilterDropdownCard(
+                                label = "مرتب‌سازی",
+                                selectedText = selOrder.second,
+                                icon = Icons.Default.SwapVert,
+                                options = listOf("popularity" to "محبوب‌ترین", "score" to "بالاترین امتیاز", "start_date" to "جدیدترین", "favorites" to "بیشترین علاقه‌مندی"),
+                                onSelect = { selOrder = it },
+                                cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(18.dp))
+                            Button(
+                                onClick = { executeSearch() },
+                                colors = ButtonDefaults.buttonColors(containerColor = primary),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
                             ) {
-                                items(favorites) { anime ->
-                                    Column(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(22.dp))
-                                            .background(glassBg)
-                                            .border(1.dp, glassBorder, RoundedCornerShape(22.dp))
-                                            .clickable {
-                                                scope.launch {
-                                                    loading = true
-                                                    try { selectedDetail = AnimeScraper.getDetails(anime.url) }
-                                                    finally { loading = false }
-                                                }
-                                            }
-                                    ) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
-                                            contentDescription = anime.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxWidth().height(210.dp)
-                                        )
-                                        Text(anime.title, color = textMain, fontSize = 13.sp, maxLines = 2, modifier = Modifier.padding(10.dp))
+                                Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            }
+                        }
+                    } else {
+                        // صفحه جستجوی سریع (دقیقاً مشابه عکس)
+                        Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                            CompactSearchBox(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = "جستجو سریع (انیمه خود را بنویسید) ...",
+                                inputBg = inputBg,
+                                borderColor = borderColor,
+                                textMain = textMain,
+                                textSub = textSub,
+                                onSearch = { executeSearch() }
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Button(
+                                    onClick = { advancedSearchMode = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = primary),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Default.FilterList, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("رفتن به جستجوی پیشرفته", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            if (loading) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(color = primary)
+                                }
+                            } else if (searchEmptyMsg != null) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(searchEmptyMsg!!, color = textSub)
+                                }
+                            } else if (searchResults.isNotEmpty()) {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(2),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(searchResults) { anime ->
+                                        AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) }
                                     }
                                 }
                             }
                         }
-                    } else {
-                        if (history.isEmpty()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("هنوز تاریخچه تماشایی ثبت نشده است.", color = textSub)
+                    }
+                }
+
+                // ==================== تب لیست من ====================
+                3 -> {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                        Text("لیست من", color = textMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(0 to "انیمه", 1 to "تاریخچه انیمه").forEach { (idx, label) ->
+                                val on = myListTab == idx
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (on) primary else cardBg)
+                                        .border(1.dp, if (on) primary else borderColor, RoundedCornerShape(10.dp))
+                                        .clickable { myListTab = idx }
+                                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                                ) {
+                                    Text(label, color = if (on) Color.White else textMain, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        CompactSearchBox(
+                            value = myListFilterText,
+                            onValueChange = { myListFilterText = it },
+                            placeholder = "جستجو در لیست من ...",
+                            inputBg = cardBg,
+                            borderColor = borderColor,
+                            textMain = textMain,
+                            textSub = textSub,
+                            onSearch = {}
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        if (myListTab == 0) {
+                            val filtered = favorites.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
+                            if (filtered.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text("لیست علاقه‌مندی‌ها خالی است.", color = textSub)
+                                }
+                            } else {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(2),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(filtered) { anime ->
+                                        AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) }
+                                    }
+                                }
                             }
                         } else {
-                            Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-                                history.forEach { h ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 5.dp)
-                                            .clip(RoundedCornerShape(20.dp))
-                                            .background(glassBg)
-                                            .border(1.dp, glassBorder, RoundedCornerShape(20.dp))
-                                            .clickable {
-                                                scope.launch {
-                                                    loading = true
-                                                    try { selectedDetail = AnimeScraper.getDetails(h.url) }
-                                                    finally { loading = false }
-                                                }
+                            val filteredH = history.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
+                            if (filteredH.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text("تاریخچه تماشایی ثبت نشده است.", color = textSub)
+                                }
+                            } else {
+                                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                    filteredH.forEach { h ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 4.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(cardBg)
+                                                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+                                                .clickable { openAnime(AnimeItem(h.url, h.title, h.poster)) }
+                                                .padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
+                                                contentDescription = h.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.width(54.dp).height(72.dp).clip(RoundedCornerShape(10.dp))
+                                            )
+                                            Spacer(Modifier.width(12.dp))
+                                            Column {
+                                                Text(h.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("قسمت ${h.episodeNum}", color = primary, fontSize = 12.sp)
                                             }
-                                            .padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
-                                            contentDescription = h.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.width(56.dp).height(76.dp).clip(RoundedCornerShape(12.dp))
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Text(h.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("آخرین قسمت دیده شده: قسمت ${h.episodeNum}", color = accentColor, fontSize = 12.sp)
                                         }
                                     }
                                 }
@@ -620,167 +716,373 @@ fun LiquidGlassAnimeApp() {
                     }
                 }
 
-                3 -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        // کارت حساب کاربری Neon
+                // ==================== تب پروفایل (مشابه عکس انیمه گیت) ====================
+                0 -> {
+                    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         Column(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(16.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp))
+                                .background(primary)
+                                .padding(top = 28.dp, bottom = 22.dp, start = 20.dp, end = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text("حساب کاربری (جیمیل)", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Box(
+                                modifier = Modifier.size(78.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(44.dp))
+                            }
                             Spacer(Modifier.height(10.dp))
-                            if (userProfile != null) {
-                                Text("جیمیل: ${userProfile!!.email}", color = textMain, fontWeight = FontWeight.SemiBold)
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    if (userProfile!!.isVip) "وضعیت اشتراک: ★ VIP فعال" else "وضعیت اشتراک: عادی (FREE)",
-                                    color = if (userProfile!!.isVip) Color(0xFF35C759) else textSub,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Button(
-                                    onClick = {
-                                        prefs.edit().remove("auth_token").apply()
-                                        authToken = ""
-                                        userProfile = null
-                                        history = emptyList()
-                                        favorites = loadLocalFavorites(ctx)
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0272D))
-                                ) { Text("خروج از حساب", color = Color.White) }
-                            } else {
-                                OutlinedTextField(
-                                    value = emailInput,
-                                    onValueChange = { emailInput = it },
-                                    label = { Text("جیمیل (example@gmail.com)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = passInput,
-                                    onValueChange = { passInput = it },
-                                    label = { Text("رمز عبور (حداقل ۶ کاراکتر)") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                if (authMsg != null) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(authMsg!!, color = accentColor, fontSize = 12.sp)
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        enabled = !authLoading,
-                                        onClick = {
-                                            scope.launch {
-                                                authLoading = true
-                                                authMsg = null
-                                                try {
-                                                    val (tok, prof) = if (isRegisterMode) AuthApi.register(emailInput, passInput) else AuthApi.login(emailInput, passInput)
-                                                    prefs.edit().putString("auth_token", tok).apply()
-                                                    authToken = tok
-                                                    userProfile = prof
-                                                    refreshCloudLibrary(tok)
-                                                } catch (e: Exception) {
-                                                    authMsg = e.message
-                                                } finally {
-                                                    authLoading = false
-                                                }
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text(if (isRegisterMode) "ثبت‌نام با جیمیل" else "ورود به حساب", color = Color.White) }
-                                    TextButton(onClick = { isRegisterMode = !isRegisterMode; authMsg = null }) {
-                                        Text(if (isRegisterMode) "حساب دارم" else "ثبت‌نام جدید", color = textMain)
+                            Text(
+                                userProfile?.email?.substringBefore("@") ?: "کاربر مهمان",
+                                color = Color.White,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                userProfile?.email ?: "برای همگام‌سازی وارد حساب شوید",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 13.sp
+                            )
+                            Spacer(Modifier.height(18.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Star, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Column {
+                                        Text("نوع اشتراک", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
+                                        Text(if (userProfile?.isVip == true) "VIP ویژه" else "رایگان", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     }
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("وضعیت حساب", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
+                                    Text(if (userProfile != null) "متصل به ابری" else "وارد نشده", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 }
                             }
                         }
 
-                        // کارت ظاهر Liquid Glass
-                        Column(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(glassBg).border(1.dp, glassBorder, RoundedCornerShape(26.dp)).padding(16.dp)
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (userProfile == null) {
+                                ProfileMenuRow(Icons.Default.Person, "ورود یا ثبت‌نام با جیمیل", cardBg, borderColor, textMain, textSub) {
+                                    showAuthDialog = true
+                                }
+                            } else {
+                                ProfileMenuRow(Icons.Default.ShoppingCart, "خرید یا تمدید اشتراک VIP", cardBg, borderColor, textMain, textSub) {
+                                    Toast.makeText(ctx, "برای فعال‌سازی VIP با پشتیبانی تماس بگیرید", Toast.LENGTH_SHORT).show()
+                                }
+                                ProfileMenuRow(Icons.Default.Favorite, "لیست‌های من (${favorites.size})", cardBg, borderColor, textMain, textSub) {
+                                    activeTab = 3
+                                }
+                                ProfileMenuRow(Icons.Default.Refresh, "بروزرسانی وضعیت اشتراک", cardBg, borderColor, textMain, textSub) {
+                                    refreshCloudLibrary(authToken)
+                                    Toast.makeText(ctx, "اطلاعات حساب بروزرسانی شد", Toast.LENGTH_SHORT).show()
+                                }
+                                ProfileMenuRow(Icons.Default.ExitToApp, "خروج از حساب کاربری", cardBg, borderColor, primary, primary) {
+                                    prefs.edit().remove("auth_token").apply()
+                                    authToken = ""
+                                    userProfile = null
+                                    history = emptyList()
+                                    Toast.makeText(ctx, "از حساب خارج شدید", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== تب تنظیمات ====================
+                4 -> {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("تنظیمات", color = textMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text("حالت شب و روز", color = textMain, fontWeight = FontWeight.Bold)
-                                    Text("تم شیشه‌ای Liquid Glass", color = textSub, fontSize = 12.sp)
-                                }
-                                Switch(
-                                    checked = darkMode,
-                                    onCheckedChange = {
-                                        darkMode = it
-                                        prefs.edit().putBoolean("dark_mode", it).apply()
-                                    }
-                                )
+                            Column {
+                                Text("حالت شب (Dark Mode)", color = textMain, fontWeight = FontWeight.Bold)
+                                Text("تغییر رنگ پس‌زمینه اپلیکیشن", color = textSub, fontSize = 12.sp)
                             }
-                            Spacer(Modifier.height(14.dp))
-                            Text("رنگ اصلی (Accent)", color = textMain, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                accentColors.forEachIndexed { idx, col ->
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(col)
-                                            .border(if (accentIdx == idx) 3.dp else 1.dp, if (accentIdx == idx) textMain else glassBorder, CircleShape)
-                                            .clickable {
-                                                accentIdx = idx
-                                                prefs.edit().putInt("accent_idx", idx).apply()
-                                            }
-                                    )
+                            Switch(
+                                checked = darkMode,
+                                onCheckedChange = {
+                                    darkMode = it
+                                    prefs.edit().putBoolean("dark_mode", it).apply()
                                 }
-                            }
+                            )
                         }
                     }
                 }
             }
         }
 
+        // نوار ناوبری ۵تایی پایین (راست به چپ دقیقاً مثل عکس‌ها: پروفایل، جستجو، خانه، لیست من، تنظیمات)
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(glassBg)
-                .border(1.dp, glassBorder, RoundedCornerShape(999.dp))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .background(cardBg)
+                .border(1.dp, borderColor)
+                .padding(vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceAround,
             verticalAlignment = Alignment.CenterVertically
         ) {
             listOf(
-                Triple(0, "خانه", Icons.Default.Home),
+                Triple(0, "پروفایل", Icons.Default.Person),
                 Triple(1, "جستجو", Icons.Default.Search),
-                Triple(2, "لیست من", Icons.Default.Favorite),
-                Triple(3, "حساب", Icons.Default.Person)
+                Triple(2, "خانه", Icons.Default.Home),
+                Triple(3, "لیست من", Icons.Default.FavoriteBorder),
+                Triple(4, "تنظیمات", Icons.Default.Settings)
             ).forEach { (idx, label, icon) ->
-                val selected = activeTab == idx
+                val on = activeTab == idx
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (selected) accentColor.copy(alpha = 0.22f) else Color.Transparent)
-                        .clickable { activeTab = idx }
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                    modifier = Modifier.clickable {
+                        activeTab = idx
+                        if (idx != 1) advancedSearchMode = false
+                    }.padding(horizontal = 8.dp, vertical = 2.dp)
                 ) {
-                    Icon(icon, contentDescription = label, tint = if (selected) accentColor else textSub)
-                    Text(label, color = if (selected) textMain else textSub, fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                    Icon(icon, contentDescription = label, tint = if (on) primary else textSub, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.height(2.dp))
+                    Text(label, color = if (on) primary else textSub, fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompactSearchBox(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    inputBg: Color,
+    borderColor: Color,
+    textMain: Color,
+    textSub: Color,
+    onSearch: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(inputBg)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            Icons.Default.Search,
+            contentDescription = null,
+            tint = textSub,
+            modifier = Modifier.size(20.dp).clickable { onSearch() }
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
+                Text(placeholder, color = textSub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = TextStyle(color = textMain, fontSize = 13.5.sp),
+                cursorBrush = SolidColor(Color(0xFFC81047)),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        if (value.isNotEmpty()) {
+            Icon(
+                Icons.Default.Close,
+                contentDescription = null,
+                tint = textSub,
+                modifier = Modifier.size(18.dp).clickable { onValueChange("") }
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilterDropdownCard(
+    label: String,
+    selectedText: String,
+    icon: ImageVector,
+    options: List<Pair<String, String>>,
+    onSelect: (Pair<String, String>) -> Unit,
+    cardBg: Color,
+    borderColor: Color,
+    textMain: Color,
+    textSub: Color,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(cardBg)
+                .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+                .clickable { expanded = true }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Icon(icon, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (selectedText.startsWith("همه")) label else selectedText,
+                    color = textMain,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { opt ->
+                DropdownMenuItem(
+                    text = { Text(opt.second) },
+                    onClick = { onSelect(opt); expanded = false }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnimeCarouselSection(
+    title: String,
+    list: List<AnimeItem>,
+    cardBg: Color,
+    borderColor: Color,
+    textMain: Color,
+    textSub: Color,
+    primary: Color,
+    onClick: (AnimeItem) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = textMain, fontWeight = FontWeight.Black, fontSize = 16.sp)
+        Icon(Icons.Default.ArrowBack, contentDescription = null, tint = primary, modifier = Modifier.size(20.dp))
+    }
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        items(list) { anime ->
+            AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.width(142.dp)) { onClick(anime) }
+        }
+    }
+}
+
+@Composable
+private fun AnimeGridCard(
+    anime: AnimeItem,
+    cardBg: Color,
+    borderColor: Color,
+    textMain: Color,
+    textSub: Color,
+    onClick: () -> Unit
+) {
+    AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.fillMaxWidth(), onClick)
+}
+
+@Composable
+private fun AnimePosterCard(
+    anime: AnimeItem,
+    cardBg: Color,
+    borderColor: Color,
+    textMain: Color,
+    textSub: Color,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    val ctx = LocalContext.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(cardBg)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().height(195.dp)) {
+            AsyncImage(
+                model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(),
+                contentDescription = anime.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (anime.score.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(anime.score, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(2.dp))
+                    Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFFC107), modifier = Modifier.size(12.dp))
+                }
+            }
+        }
+        Column(modifier = Modifier.padding(8.dp)) {
+            Text(anime.title, color = textMain, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(3.dp))
+            Text(
+                listOfNotNull(
+                    anime.episodesCount.takeIf { it.isNotBlank() }?.let { "Ep $it" },
+                    anime.year.takeIf { it.isNotBlank() }
+                ).joinToString("  ·  "),
+                color = textSub,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProfileMenuRow(
+    icon: ImageVector,
+    title: String,
+    cardBg: Color,
+    borderColor: Color,
+    textColor: Color,
+    iconTint: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(cardBg)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.width(12.dp))
+            Text(title, color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        }
+        Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = iconTint)
     }
 }

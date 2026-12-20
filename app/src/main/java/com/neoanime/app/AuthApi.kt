@@ -21,13 +21,10 @@ object AuthApi {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .header("User-Agent", AnimeScraper.UA)
         if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
-
         AnimeScraper.http.newCall(builder.build()).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-            if (!resp.isSuccessful) {
-                throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
-            }
+            if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
             return obj
         }
     }
@@ -39,13 +36,10 @@ object AuthApi {
             .header("Authorization", "Bearer $token")
             .header("User-Agent", AnimeScraper.UA)
             .build()
-
         AnimeScraper.http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-            if (!resp.isSuccessful) {
-                throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
-            }
+            if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
             return obj
         }
     }
@@ -77,7 +71,7 @@ object AuthApi {
         if (fArr != null) {
             for (i in 0 until fArr.length()) {
                 val o = fArr.getJSONObject(i)
-                favs.add(AnimeItem(o.optString("url"), o.optString("title"), o.optString("poster")))
+                favs.add(AnimeItem(url = o.optString("url"), title = o.optString("title"), poster = o.optString("poster")))
             }
         }
         val hist = mutableListOf<HistoryItem>()
@@ -92,10 +86,7 @@ object AuthApi {
     }
 
     suspend fun toggleFavorite(token: String, item: AnimeItem): Boolean = withContext(Dispatchers.IO) {
-        val body = JSONObject()
-            .put("url", item.url)
-            .put("title", item.title)
-            .put("poster", item.poster)
+        val body = JSONObject().put("url", item.url).put("title", item.title).put("poster", item.poster)
         val res = postJson("/api/user/favorites", body, token)
         res.optBoolean("added", true)
     }

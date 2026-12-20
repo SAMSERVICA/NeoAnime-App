@@ -44,20 +44,13 @@ object RemoteConfig {
 
     suspend fun fetch(): LiveConfig = withContext(Dispatchers.IO) {
         val url = decodeStr(ENC_SYNC_URL)
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", AnimeScraper.UA)
-            .build()
-
+        val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
         val body = AnimeScraper.http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("Sync HTTP ${resp.code}")
             resp.body?.string() ?: throw Exception("Empty response")
         }
-
         val wrapper = JSONObject(body)
-        val decryptedJson = decryptPayload(wrapper.getString("d"))
-        val obj = JSONObject(decryptedJson)
-
+        val obj = JSONObject(decryptPayload(wrapper.getString("d")))
         val sources = mutableListOf<String>()
         val arr = obj.optJSONArray("sources")
         if (arr != null) {
@@ -67,7 +60,6 @@ object RemoteConfig {
             }
         }
         AnimeScraper.updateSources(sources)
-
         LiveConfig(
             sources = sources,
             subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),

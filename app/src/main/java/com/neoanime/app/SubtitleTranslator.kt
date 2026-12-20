@@ -17,17 +17,11 @@ object SubtitleTranslator {
         val cacheFile = File(context.cacheDir, "sub_fa_${md5(subUrl)}.vtt")
         if (cacheFile.exists() && cacheFile.length() > 20) return cacheFile
 
-        val req = Request.Builder()
-            .url(subUrl)
-            .header("User-Agent", AnimeScraper.UA)
-            .header("Referer", referer)
-            .build()
-
+        val req = Request.Builder().url(subUrl).header("User-Agent", AnimeScraper.UA).header("Referer", referer).build()
         val raw = AnimeScraper.http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             resp.body?.string() ?: return null
         }
-
         val cues = parseCues(raw)
         if (cues.isEmpty()) return null
 
@@ -39,11 +33,8 @@ object SubtitleTranslator {
             for (k in chunk.indices) chunk[k].text = translated.getOrElse(k) { chunk[k].text }
             i = end
         }
-
         val sb = StringBuilder("WEBVTT\n\n")
-        cues.forEachIndexed { idx, cue ->
-            sb.append("${idx + 1}\n${cue.ts}\n\u202B${cue.text}\u202C\n\n")
-        }
+        cues.forEachIndexed { idx, cue -> sb.append("${idx + 1}\n${cue.ts}\n\u202B${cue.text}\u202C\n\n") }
         cacheFile.writeText(sb.toString(), Charsets.UTF_8)
         return cacheFile
     }
