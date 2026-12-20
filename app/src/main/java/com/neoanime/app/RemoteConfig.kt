@@ -3,9 +3,11 @@ package com.neoanime.app
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 data class LiveConfig(
     val sources: List<String>,
@@ -27,10 +29,37 @@ object RemoteConfig {
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
     private const val ENC_CRYPTO_KEY = "S3Vyb1N0cmVhbS1FbmMtOTk="
 
+    private val defaultSources = listOf(
+        "https://gogoanime.by",
+        "https://9anime.or.at",
+        "https://aniwaves.org"
+    )
+
+    private val fastHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
     private fun decodeStr(b64: String): String =
         String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
 
     fun panelBaseUrl(): String = decodeStr(ENC_BASE_URL)
+
+    fun fallbackConfig(): LiveConfig {
+        AnimeScraper.updateSources(defaultSources)
+        return LiveConfig(
+            sources = defaultSources,
+            subtitlesEnabled = true,
+            maintenanceMode = false,
+            maintenanceMessage = "",
+            noticeEnabled = false,
+            noticeTitle = "اطلاعیه",
+            noticeText = "",
+            forceUpdate = false,
+            latestVersion = CURRENT_VERSION_CODE,
+            updateUrl = ""
+        )
+    }
 
     private fun decryptPayload(payloadB64: String): String {
         val xored = Base64.decode(payloadB64, Base64.URL_SAFE)
@@ -42,35 +71,40 @@ object RemoteConfig {
         return String(plain, Charsets.UTF_8)
     }
 
-    suspend fun fetch(): LiveConfig = withContext(Dispatchers.IO) {
-        val url = decodeStr(ENC_SYNC_URL)
-        val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
-        val body = AnimeScraper.http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw Exception("Sync HTTP ${resp.code}")
-            resp.body?.string() ?: throw Exception("Empty response")
-        }
-        val wrapper = JSONObject(body)
-        val obj = JSONObject(decryptPayload(wrapper.getString("d")))
-        val sources = mutableListOf<String>()
-        val arr = obj.optJSONArray("sources")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val u = arr.optString(i).trim().trimEnd('/')
-                if (u.startsWith("http")) sources.add(u)
+    suspend fun fetchOrFallback(): LiveConfig = withContext(Dispatchers.IO) {
+        try {
+            val url = decodeStr(ENC_SYNC_URL)
+            val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
+            val body = fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw Exception("Sync HTTP ${resp.code}")
+                resp.body?.string() ?: throw Exception("Empty response")
             }
+            val wrapper = JSONObject(body)
+            val obj = JSONObject(decryptPayload(wrapper.getString("d")))
+            val sources = mutableListOf<String>()
+            val arr = obj.optJSONArray("sources")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i).trim().trimEnd('/')
+                    if (u.startsWith("http")) sources.add(u)
+                }
+            }
+            val finalSources = if (sources.isEmpty()) defaultSources else sources
+            AnimeScraper.updateSources(finalSources)
+            LiveConfig(
+                sources = finalSources,
+                subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
+                maintenanceMode = obj.optBoolean("maintenance_mode", false),
+                maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),
+                noticeEnabled = obj.optBoolean("notice_enabled", false),
+                noticeTitle = obj.optString("notice_title", "اطلاعیه"),
+                noticeText = obj.optString("notice_text", ""),
+                forceUpdate = obj.optBoolean("force_update", false),
+                latestVersion = obj.optInt("latest_version", CURRENT_VERSION_CODE),
+                updateUrl = obj.optString("update_url", "")
+            )
+        } catch (_: Exception) {
+            fallbackConfig()
         }
-        AnimeScraper.updateSources(sources)
-        LiveConfig(
-            sources = sources,
-            subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
-            maintenanceMode = obj.optBoolean("maintenance_mode", false),
-            maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),
-            noticeEnabled = obj.optBoolean("notice_enabled", false),
-            noticeTitle = obj.optString("notice_title", "اطلاعیه"),
-            noticeText = obj.optString("notice_text", ""),
-            forceUpdate = obj.optBoolean("force_update", false),
-            latestVersion = obj.optInt("latest_version", CURRENT_VERSION_CODE),
-            updateUrl = obj.optString("update_url", "")
-        )
     }
 }

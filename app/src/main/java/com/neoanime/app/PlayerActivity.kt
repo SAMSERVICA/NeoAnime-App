@@ -55,6 +55,21 @@ class PlayerActivity : ComponentActivity() {
         )
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+
+        val sniffer = WebView(this).apply {
+            alpha = 0.01f
+            visibility = View.VISIBLE
+            webChromeClient = WebChromeClient()
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                userAgentString = AnimeScraper.UA
+            }
+        }.also { snifferWebView = it }
+        root.addView(sniffer, FrameLayout.LayoutParams(1, 1))
+
         val playerView = PlayerView(this).apply {
             useController = true
             setShowSubtitleButton(true)
@@ -64,11 +79,10 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // لایه لودینگ اختصاصی تا کاربر هرگز سایت منبع را نبیند
         val loadingBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#EE0B0E14"))
+            setBackgroundColor(Color.parseColor("#FF0B0E14"))
         }
         val spinner = ProgressBar(this)
         val statusTxt = TextView(this).apply {
@@ -84,24 +98,11 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // اسنیفر مخفی (نامرئی) برای شکار لینک m3u8 / mp4 بدون نمایش سایت
-        val sniffer = WebView(this).apply {
-            alpha = 0f
-            visibility = View.INVISIBLE
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                userAgentString = AnimeScraper.UA
-            }
-        }.also { snifferWebView = it }
-        root.addView(sniffer, FrameLayout.LayoutParams(1, 1))
-
         setContentView(root)
 
         fun startNativePlayback(streamUrl: String, headers: Map<String, String>) {
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 snifferWebView?.stopLoading()
                 snifferWebView?.destroy()
                 snifferWebView = null
@@ -129,6 +130,7 @@ class PlayerActivity : ComponentActivity() {
                         }
                     } else null
 
+                    if (isFinishing || isDestroyed) return@launch
                     val itemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
                     if (subFile != null && subFile.exists()) {
                         val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
@@ -187,7 +189,6 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                // کلیک خودکار مخفی روی دکمه پخش برای شروع درخواست m3u8
                 view?.evaluateJavascript(
                     "(function(){try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid,button');if(b)b.click();}catch(e){}})();",
                     null
@@ -196,15 +197,19 @@ class PlayerActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            val (embedUrl, ref) = AnimeScraper.getEmbedUrl(epUrl)
+            val (directHint, embedUrl, ref) = AnimeScraper.getEmbedAndDirectHints(epUrl)
+            if (!directHint.isNullOrBlank() && streamCaptured.compareAndSet(false, true)) {
+                startNativePlayback(directHint, mapOf("Referer" to ref))
+                return@launch
+            }
             sniffer.loadUrl(embedUrl, mapOf("Referer" to ref))
 
             mainHandler.postDelayed({
-                if (!streamCaptured.get()) {
+                if (!streamCaptured.get() && !isFinishing && !isDestroyed) {
                     statusTxt.text = "استریم مستقیم از سرور فعلی پیدا نشد. لطفاً دوباره امتحان کنید."
                     spinner.visibility = View.GONE
                 }
-            }, 15000)
+            }, 16000)
         }
     }
 

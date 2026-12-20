@@ -11,6 +11,8 @@ data class UserProfile(val email: String, val isVip: Boolean)
 data class HistoryItem(val url: String, val title: String, val poster: String, val episodeNum: String)
 data class UserLibrary(val favorites: List<AnimeItem>, val history: List<HistoryItem>)
 
+class UnauthorizedException(msg: String) : Exception(msg)
+
 object AuthApi {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
@@ -24,6 +26,7 @@ object AuthApi {
         AnimeScraper.http.newCall(builder.build()).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "ایمیل یا رمز عبور اشتباه است"))
             if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
             return obj
         }
@@ -39,6 +42,7 @@ object AuthApi {
         AnimeScraper.http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "نشست کاربری منقضی شده است"))
             if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
             return obj
         }

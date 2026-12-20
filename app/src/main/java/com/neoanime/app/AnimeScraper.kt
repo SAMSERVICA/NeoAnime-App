@@ -2,8 +2,11 @@ package com.neoanime.app
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
@@ -17,8 +20,7 @@ data class AnimeItem(
     val episodesCount: String = "",
     val year: String = "",
     val status: String = "",
-    val synopsis: String = "",
-    val malId: Int = 0
+    val synopsis: String = ""
 )
 
 data class EpisodeItem(val url: String, val number: String, val title: String)
@@ -41,18 +43,24 @@ data class HomeCatalog(
 
 object AnimeScraper {
     const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
     @Volatile
-    private var liveSources: List<String> = emptyList()
+    private var liveSources: List<String> = listOf(
+        "https://gogoanime.by",
+        "https://9anime.or.at",
+        "https://aniwaves.org"
+    )
 
     fun updateSources(newSources: List<String>) {
-        liveSources = newSources.map { it.trim().trimEnd('/') }.filter { it.startsWith("http") }
+        val clean = newSources.map { it.trim().trimEnd('/') }.filter { it.startsWith("http") }
+        if (clean.isNotEmpty()) liveSources = clean
     }
 
     private fun fetchText(url: String, referer: String? = null): String {
@@ -64,12 +72,58 @@ object AnimeScraper {
         }
     }
 
-    private fun parseJikanList(jsonStr: String): List<AnimeItem> {
+    private fun postAniList(payload: JSONObject): JSONObject {
+        val req = Request.Builder()
+            .url("https://graphql.anilist.co")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .header("User-Agent", UA)
+            .header("Accept", "application/json")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("AniList HTTP ${resp.code}")
+            return JSONObject(resp.body?.string() ?: "{}")
+        }
+    }
+
+    private fun parseAniListArray(arr: JSONArray?): List<AnimeItem> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<AnimeItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val id = o.optInt("id", 0)
+            val tObj = o.optJSONObject("title")
+            val title = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: tObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: "Anime"
+            val poster = o.optJSONObject("coverImage")?.optString("large") ?: ""
+            val avg = o.optInt("averageScore", 0)
+            val score = if (avg > 0) String.format("%.1f", avg / 10.0) else ""
+            val eps = o.optInt("episodes", 0).let { if (it > 0) "$it" else "?" }
+            val yr = o.optInt("seasonYear", 0).let { if (it > 0) "$it" else "" }
+            val st = o.optString("status", "")
+            val syn = o.optString("description", "").replace(Regex("<[^>]+>"), "").take(600)
+            list.add(
+                AnimeItem(
+                    url = "al://$id/${URLEncoder.encode(title, "UTF-8")}",
+                    title = title,
+                    poster = poster,
+                    score = score,
+                    episodesCount = eps,
+                    year = yr,
+                    status = st,
+                    synopsis = syn
+                )
+            )
+        }
+        return list
+    }
+
+    private fun parseJikanArray(jsonStr: String): List<AnimeItem> {
         val arr = JSONObject(jsonStr).optJSONArray("data") ?: return emptyList()
         val list = ArrayList<AnimeItem>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val malId = o.optInt("mal_id", 0)
+            val id = o.optInt("mal_id", 0)
             val title = o.optString("title_english").takeIf { it.isNotBlank() && it != "null" }
                 ?: o.optString("title", "Anime")
             val poster = o.optJSONObject("images")?.optJSONObject("jpg")?.optString("large_image_url")
@@ -79,65 +133,144 @@ object AnimeScraper {
             val score = if (scoreVal > 0) String.format("%.1f", scoreVal) else ""
             val eps = o.optInt("episodes", 0).let { if (it > 0) "$it" else "?" }
             val yr = o.optInt("year", 0).let { if (it > 0) "$it" else "" }
-            val st = o.optString("status", "")
             val syn = o.optString("synopsis", "").take(600)
             list.add(
                 AnimeItem(
-                    url = "mal://$malId/${URLEncoder.encode(title, "UTF-8")}",
+                    url = "mal://$id/${URLEncoder.encode(title, "UTF-8")}",
                     title = title,
                     poster = poster,
                     score = score,
                     episodesCount = eps,
                     year = yr,
-                    status = st,
-                    synopsis = syn,
-                    malId = malId
+                    synopsis = syn
                 )
             )
         }
         return list
     }
 
-    suspend fun fetchHomeCatalog(): HomeCatalog = withContext(Dispatchers.IO) {
-        val airing = try {
-            parseJikanList(fetchText("https://api.jikan.moe/v4/top/anime?filter=airing&limit=14"))
-        } catch (_: Exception) { emptyList() }
-        val seasonal = try {
-            parseJikanList(fetchText("https://api.jikan.moe/v4/seasons/now?limit=14"))
-        } catch (_: Exception) { emptyList() }
-        val popular = try {
-            parseJikanList(fetchText("https://api.jikan.moe/v4/top/anime?filter=bypopularity&limit=14"))
-        } catch (_: Exception) { emptyList() }
-        HomeCatalog(airing, seasonal, popular)
+    private fun parseSiteCards(html: String, baseUrl: String): List<AnimeItem> {
+        val doc = Jsoup.parse(html, baseUrl)
+        val root = doc.selectFirst(".listupd, .film_list-wrap, .ani.items, main, #content") ?: doc
+        val cards = root.select("article.bs, .flw-item, .film_list-wrap .item, .ani.items .item, .items li")
+        val seen = HashSet<String>()
+        val result = ArrayList<AnimeItem>()
+        for (card in cards) {
+            val img = card.selectFirst("img") ?: continue
+            val titleEl = card.selectFirst("a.d-title, .film-name a, .name a, .tt, .film-name, .name, .title, h2 a, h3 a")
+            val a = (if (titleEl != null && titleEl.tagName() == "a") titleEl else null) ?: card.selectFirst("a[href]") ?: continue
+            val href = a.absUrl("href").trim()
+            if (!href.startsWith("http") || seen.contains(href)) continue
+            val title = (titleEl?.text() ?: img.attr("alt")).replace(Regex("\\s+"), " ").trim()
+            if (title.length < 2) continue
+            val poster = listOf(img.absUrl("data-src"), img.absUrl("data-lazy-src"), img.absUrl("src"))
+                .firstOrNull { it.startsWith("http") && !it.startsWith("data:") } ?: continue
+            seen.add(href)
+            result.add(AnimeItem(url = href, title = title, poster = poster))
+        }
+        return result.take(24)
     }
 
-    suspend fun searchJikanAdvanced(
+    suspend fun fetchHomeCatalog(): HomeCatalog = withContext(Dispatchers.IO) {
+        // لایه ۱: AniList GraphQL
+        try {
+            val gql = "query { airing: Page(page: 1, perPage: 14) { media(type: ANIME, status: RELEASING, sort: POPULARITY_DESC, isAdult: false) { id title { english romaji } coverImage { large } averageScore episodes seasonYear status description(asHtml: false) } } seasonal: Page(page: 1, perPage: 14) { media(type: ANIME, sort: TRENDING_DESC, isAdult: false) { id title { english romaji } coverImage { large } averageScore episodes seasonYear status description(asHtml: false) } } popular: Page(page: 1, perPage: 14) { media(type: ANIME, sort: SCORE_DESC, isAdult: false) { id title { english romaji } coverImage { large } averageScore episodes seasonYear status description(asHtml: false) } } }"
+            val data = postAniList(JSONObject().put("query", gql)).optJSONObject("data")
+            val airing = parseAniListArray(data?.optJSONObject("airing")?.optJSONArray("media"))
+            val seasonal = parseAniListArray(data?.optJSONObject("seasonal")?.optJSONArray("media"))
+            val popular = parseAniListArray(data?.optJSONObject("popular")?.optJSONArray("media"))
+            if (airing.isNotEmpty() || seasonal.isNotEmpty() || popular.isNotEmpty()) {
+                return@withContext HomeCatalog(airing, seasonal, popular)
+            }
+        } catch (_: Exception) {
+        }
+
+        // لایه ۲: Jikan تک‌درخواست
+        try {
+            val list = parseJikanArray(fetchText("https://api.jikan.moe/v4/top/anime?limit=24"))
+            if (list.isNotEmpty()) {
+                return@withContext HomeCatalog(
+                    airing = list.take(12),
+                    seasonal = list.drop(6).take(12).ifEmpty { list },
+                    popular = list.reversed().take(12)
+                )
+            }
+        } catch (_: Exception) {
+        }
+
+        // لایه ۳: سایت‌های منبع
+        for (base in liveSources) {
+            try {
+                val cards = parseSiteCards(fetchText("$base/", "$base/"), base)
+                if (cards.isNotEmpty()) {
+                    return@withContext HomeCatalog(
+                        airing = cards.take(12),
+                        seasonal = cards.drop(6).take(12).ifEmpty { cards },
+                        popular = cards.reversed().take(12)
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+        throw Exception("اتصال به سرور انیمه‌ها برقرار نشد. اینترنت خود را بررسی کنید.")
+    }
+
+    suspend fun searchAdvanced(
         query: String,
-        genreId: String,
+        genreName: String,
         status: String,
         type: String,
         minScore: String,
-        rating: String,
         year: String,
         orderBy: String
     ): List<AnimeItem> = withContext(Dispatchers.IO) {
-        val params = mutableListOf("limit=24", "sfw=true")
-        if (query.isNotBlank()) params.add("q=${URLEncoder.encode(query.trim(), "UTF-8")}")
-        if (genreId.isNotBlank()) params.add("genres=$genreId")
-        if (status.isNotBlank()) params.add("status=$status")
-        if (type.isNotBlank()) params.add("type=$type")
-        if (minScore.isNotBlank()) params.add("min_score=$minScore")
-        if (rating.isNotBlank()) params.add("rating=$rating")
-        if (year.isNotBlank()) {
-            params.add("start_date=$year-01-01")
-            params.add("end_date=$year-12-31")
+        try {
+            val vars = JSONObject()
+            val varDefs = mutableListOf<String>()
+            val mediaArgs = mutableListOf("type: ANIME", "isAdult: false")
+            if (query.isNotBlank()) {
+                varDefs.add("\$search: String")
+                mediaArgs.add("search: \$search")
+                vars.put("search", query.trim())
+            }
+            if (genreName.isNotBlank()) {
+                varDefs.add("\$genre: String")
+                mediaArgs.add("genre: \$genre")
+                vars.put("genre", genreName)
+            }
+            if (status.isNotBlank()) mediaArgs.add("status: $status")
+            if (type.isNotBlank()) mediaArgs.add("format: $type")
+            if (minScore.isNotBlank()) {
+                val s = (minScore.toIntOrNull() ?: 0) * 10
+                if (s > 0) mediaArgs.add("averageScore_greater: $s")
+            }
+            if (year.isNotBlank()) {
+                year.toIntOrNull()?.let { mediaArgs.add("seasonYear: $it") }
+            }
+            val sortEnum = when (orderBy) {
+                "score" -> "SCORE_DESC"
+                "start_date" -> "START_DATE_DESC"
+                "favorites" -> "FAVOURITES_DESC"
+                else -> "POPULARITY_DESC"
+            }
+            mediaArgs.add("sort: $sortEnum")
+
+            val header = if (varDefs.isEmpty()) "query" else "query(${varDefs.joinToString(", ")})"
+            val gql = "$header { Page(page: 1, perPage: 24) { media(${mediaArgs.joinToString(", ")}) { id title { english romaji } coverImage { large } averageScore episodes seasonYear status description(asHtml: false) } } }"
+            val data = postAniList(JSONObject().put("query", gql).put("variables", vars)).optJSONObject("data")
+            return@withContext parseAniListArray(data?.optJSONObject("Page")?.optJSONArray("media"))
+        } catch (_: Exception) {
         }
-        if (orderBy.isNotBlank()) {
-            params.add("order_by=$orderBy")
-            params.add("sort=desc")
+
+        if (query.isNotBlank()) {
+            try {
+                val qEnc = URLEncoder.encode(query.trim(), "UTF-8")
+                val jRes = parseJikanArray(fetchText("https://api.jikan.moe/v4/anime?q=$qEnc&limit=20&sfw=true"))
+                if (jRes.isNotEmpty()) return@withContext jRes
+            } catch (_: Exception) {
+            }
         }
-        val url = "https://api.jikan.moe/v4/anime?${params.joinToString("&")}"
-        parseJikanList(fetchText(url))
+        emptyList()
     }
 
     private fun extractEpisodesFromDoc(doc: org.jsoup.nodes.Document, baseUrl: String): List<EpisodeItem> {
@@ -171,13 +304,11 @@ object AnimeScraper {
     }
 
     private fun findBestSourceAnimeUrl(title: String): String? {
-        val sources = liveSources
-        if (sources.isEmpty()) return null
         val cleanQuery = title.replace(Regex("[^a-zA-Z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
         val qEnc = URLEncoder.encode(cleanQuery, "UTF-8")
         val searchPaths = listOf("/?s=$qEnc", "/filter?keyword=$qEnc", "/search?keyword=$qEnc")
 
-        for (base in sources) {
+        for (base in liveSources) {
             for (pat in searchPaths) {
                 try {
                     val html = fetchText("$base$pat", "$base/")
@@ -229,15 +360,18 @@ object AnimeScraper {
         )
     }
 
-    suspend fun getEmbedUrl(epUrl: String): Pair<String, String> = withContext(Dispatchers.IO) {
+    suspend fun getEmbedAndDirectHints(epUrl: String): Triple<String?, String, String> = withContext(Dispatchers.IO) {
+        var direct: String? = null
+        var embedUrl = epUrl
         try {
             val html = fetchText(epUrl, epUrl)
+            direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
             val doc = Jsoup.parse(html, epUrl)
             val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src]")
             val src = iframe?.absUrl("src")?.trim() ?: ""
-            if (src.startsWith("http")) return@withContext (src to epUrl)
+            if (src.startsWith("http")) embedUrl = src
         } catch (_: Exception) {
         }
-        epUrl to epUrl
+        Triple(direct, embedUrl, epUrl)
     }
 }
