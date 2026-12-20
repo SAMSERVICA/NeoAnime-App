@@ -23,11 +23,14 @@ data class LiveConfig(
 object RemoteConfig {
     const val CURRENT_VERSION_CODE = 2
 
+    private const val ENC_BASE_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNA=="
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
     private const val ENC_CRYPTO_KEY = "S3Vyb1N0cmVhbS1FbmMtOTk="
 
     private fun decodeStr(b64: String): String =
         String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+
+    fun panelBaseUrl(): String = decodeStr(ENC_BASE_URL)
 
     private fun decryptPayload(payloadB64: String): String {
         val xored = Base64.decode(payloadB64, Base64.URL_SAFE)
@@ -63,7 +66,6 @@ object RemoteConfig {
                 if (u.startsWith("http")) sources.add(u)
             }
         }
-
         AnimeScraper.updateSources(sources)
 
         LiveConfig(

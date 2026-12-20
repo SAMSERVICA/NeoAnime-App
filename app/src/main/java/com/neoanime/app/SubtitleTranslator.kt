@@ -10,16 +10,12 @@ import java.security.MessageDigest
 object SubtitleTranslator {
     private data class Cue(val ts: String, var text: String)
 
-    private fun md5(input: String): String {
-        val md = MessageDigest.getInstance("MD5")
-        return md.digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
-    }
+    private fun md5(input: String): String =
+        MessageDigest.getInstance("MD5").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    fun translateUrlSync(context: Context, subUrl: String, referer: String): ByteArray? {
+    fun translateUrlSync(context: Context, subUrl: String, referer: String): File? {
         val cacheFile = File(context.cacheDir, "sub_fa_${md5(subUrl)}.vtt")
-        if (cacheFile.exists() && cacheFile.length() > 20) {
-            return cacheFile.readBytes()
-        }
+        if (cacheFile.exists() && cacheFile.length() > 20) return cacheFile
 
         val req = Request.Builder()
             .url(subUrl)
@@ -33,23 +29,23 @@ object SubtitleTranslator {
         }
 
         val cues = parseCues(raw)
-        if (cues.isEmpty()) return raw.toByteArray(Charsets.UTF_8)
+        if (cues.isEmpty()) return null
 
-        val batchSize = 25
         var i = 0
         while (i < cues.size) {
-            val end = minOf(i + batchSize, cues.size)
+            val end = minOf(i + 25, cues.size)
             val chunk = cues.subList(i, end)
             val translated = translateBatch(chunk.map { it.text })
-            for (k in chunk.indices) {
-                chunk[k].text = translated.getOrElse(k) { chunk[k].text }
-            }
+            for (k in chunk.indices) chunk[k].text = translated.getOrElse(k) { chunk[k].text }
             i = end
         }
 
-        val vttFa = buildVtt(cues)
-        cacheFile.writeText(vttFa, Charsets.UTF_8)
-        return vttFa.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder("WEBVTT\n\n")
+        cues.forEachIndexed { idx, cue ->
+            sb.append("${idx + 1}\n${cue.ts}\n\u202B${cue.text}\u202C\n\n")
+        }
+        cacheFile.writeText(sb.toString(), Charsets.UTF_8)
+        return cacheFile
     }
 
     private fun parseCues(raw: String): MutableList<Cue> {
@@ -68,36 +64,20 @@ object SubtitleTranslator {
         return list
     }
 
-    private fun translateBatch(lines: List<String>): List<String> {
-        return try {
-            val joined = lines.joinToString("\n")
-            val q = URLEncoder.encode(joined, "UTF-8")
-            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
-            val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
-            val body = AnimeScraper.http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return lines
-                resp.body?.string() ?: return lines
-            }
-            val root = JSONArray(body)
-            val sentences = root.getJSONArray(0)
-            val sb = StringBuilder()
-            for (i in 0 until sentences.length()) {
-                sb.append(sentences.getJSONArray(i).getString(0))
-            }
-            val outLines = sb.toString().split("\n")
-            if (outLines.size == lines.size) outLines else lines.indices.map { outLines.getOrElse(it) { lines[it] } }
-        } catch (_: Exception) {
-            lines
+    private fun translateBatch(lines: List<String>): List<String> = try {
+        val q = URLEncoder.encode(lines.joinToString("\n"), "UTF-8")
+        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
+        val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
+        val body = AnimeScraper.http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return lines
+            resp.body?.string() ?: return lines
         }
-    }
-
-    private fun buildVtt(cues: List<Cue>): String {
-        val sb = StringBuilder("WEBVTT\n\n")
-        cues.forEachIndexed { idx, cue ->
-            sb.append("${idx + 1}\n")
-            sb.append("${cue.ts}\n")
-            sb.append("\u202B${cue.text}\u202C\n\n")
-        }
-        return sb.toString()
+        val sentences = JSONArray(body).getJSONArray(0)
+        val sb = StringBuilder()
+        for (i in 0 until sentences.length()) sb.append(sentences.getJSONArray(i).getString(0))
+        val out = sb.toString().split("\n")
+        if (out.size == lines.size) out else lines.indices.map { out.getOrElse(it) { lines[it] } }
+    } catch (_: Exception) {
+        lines
     }
 }

@@ -17,7 +17,7 @@ data class AnimeDetail(
     val description: String,
     val episodes: List<EpisodeItem>
 )
-data class WatchTarget(val embedUrl: String, val referer: String)
+data class StreamSource(val streamUrl: String?, val subtitleUrl: String?, val embedFallback: String, val referer: String)
 
 object AnimeScraper {
     const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -36,7 +36,6 @@ object AnimeScraper {
     }
 
     private val skipParts = listOf("/az-list", "/filter", "/genre/", "/tag/", "/page/", "/schedule", "/contact", "/dmca", "/browser")
-    private val badTitleRegex = Regex("^\\s*\\d+\\s*(TV|OVA|ONA|Movie|Special|Sub|Dub|Ep|Eps)?\\s*$", RegexOption.IGNORE_CASE)
 
     private fun fetchHtml(url: String, referer: String): String {
         val req = Request.Builder()
@@ -51,17 +50,11 @@ object AnimeScraper {
         }
     }
 
-    private fun cleanTitle(raw: String): String {
-        val t = raw.replace(Regex("\\s+"), " ").trim()
-        val parts = t.split(" ")
-        if (parts.size >= 2 && parts.size % 2 == 0) {
-            val half = parts.size / 2
-            val first = parts.subList(0, half).joinToString(" ")
-            val second = parts.subList(half, parts.size).joinToString(" ")
-            if (first.equals(second, ignoreCase = true)) return first
-        }
-        return t
-    }
+    private fun cleanTitle(raw: String): String =
+        raw.replace(Regex("\\s+"), " ").trim()
+
+    private fun normalizeSeriesUrl(rawUrl: String): String =
+        rawUrl.replace(Regex("-episode-\\d+/?$", RegexOption.IGNORE_CASE), "/")
 
     private fun parseCards(html: String, baseUrl: String): List<AnimeItem> {
         val doc = Jsoup.parse(html, baseUrl)
@@ -74,23 +67,17 @@ object AnimeScraper {
             val img = card.selectFirst("img") ?: continue
             val titleEl = card.selectFirst("a.d-title, .film-name a, .name a, .tt, .film-name, .name, .title, h2 a, h3 a, h2, h3")
             val a = (if (titleEl != null && titleEl.tagName() == "a") titleEl else null) ?: card.selectFirst("a[href]") ?: continue
-
             val fullUrl = a.absUrl("href").trim()
             if (fullUrl.isBlank() || seen.contains(fullUrl)) continue
             if (skipParts.any { fullUrl.lowercase().contains(it) }) continue
 
-            val candidates = listOfNotNull(
+            val title = listOfNotNull(
                 titleEl?.attr("data-jp"),
                 titleEl?.attr("title"),
                 titleEl?.text(),
                 img.attr("alt"),
-                img.attr("title"),
                 a.attr("title")
-            )
-            val title = candidates
-                .map { cleanTitle(it) }
-                .firstOrNull { it.length >= 2 && !badTitleRegex.matches(it) }
-                ?: continue
+            ).map { cleanTitle(it) }.firstOrNull { it.length >= 2 } ?: continue
 
             val poster = listOf(
                 img.absUrl("data-src"),
@@ -101,18 +88,15 @@ object AnimeScraper {
             seen.add(fullUrl)
             result.add(AnimeItem(fullUrl, title, poster))
         }
-        return result.take(30)
+        return result.take(36)
     }
 
-    suspend fun getHome(sourceIndex: Int): List<AnimeItem> = withContext(Dispatchers.IO) {
+    suspend fun getHomeSilentFailover(): List<AnimeItem> = withContext(Dispatchers.IO) {
         val sources = liveSources
-        if (sources.isEmpty()) throw Exception("هیچ سروری در پنل تنظیم نشده است")
-        val safeIdx = sourceIndex.coerceIn(0, sources.lastIndex)
-        val order = listOf(safeIdx) + sources.indices.filter { it != safeIdx }
+        if (sources.isEmpty()) throw Exception("منبعی در دسترس نیست")
         var lastErr: Exception? = null
-        for (idx in order) {
+        for (base in sources) {
             try {
-                val base = sources[idx]
                 val html = fetchHtml("$base/", "$base/")
                 val items = parseCards(html, base)
                 if (items.isNotEmpty()) return@withContext items
@@ -120,79 +104,166 @@ object AnimeScraper {
                 lastErr = e
             }
         }
-        throw lastErr ?: Exception("بارگذاری لیست ناموفق بود")
+        throw lastErr ?: Exception("بارگذاری ناموفق بود")
     }
 
-    suspend fun search(query: String, sourceIndex: Int): List<AnimeItem> = withContext(Dispatchers.IO) {
+    suspend fun searchAdvancedSilentFailover(
+        query: String,
+        genre: String = "",
+        status: String = "",
+        type: String = "",
+        sort: String = ""
+    ): List<AnimeItem> = withContext(Dispatchers.IO) {
         val sources = liveSources
         if (sources.isEmpty()) return@withContext emptyList()
-        val safeIdx = sourceIndex.coerceIn(0, sources.lastIndex)
-        val qEnc = URLEncoder.encode(query.trim(), "UTF-8")
-        val qWords = Regex("[a-zA-Z0-9]+").findAll(query.lowercase()).map { it.value }.filter { it.length >= 2 }.toList()
-        val patterns = listOf("/?s=$qEnc", "/filter?keyword=$qEnc", "/browser?keyword=$qEnc", "/search?keyword=$qEnc")
-        val order = listOf(safeIdx) + sources.indices.filter { it != safeIdx }
 
-        var fallback: List<AnimeItem>? = null
-        for (idx in order) {
-            val base = sources[idx]
+        val qEnc = URLEncoder.encode(query.trim(), "UTF-8")
+        val params = mutableListOf<String>()
+        if (query.isNotBlank()) params.add("keyword=$qEnc")
+        if (genre.isNotBlank()) params.add("genre=${URLEncoder.encode(genre, "UTF-8")}")
+        if (status.isNotBlank()) params.add("status=${URLEncoder.encode(status, "UTF-8")}")
+        if (type.isNotBlank()) params.add("type=${URLEncoder.encode(type, "UTF-8")}")
+        if (sort.isNotBlank()) params.add("sort=${URLEncoder.encode(sort, "UTF-8")}")
+
+        val filterQuery = params.joinToString("&")
+        val patterns = mutableListOf<String>()
+        if (filterQuery.isNotBlank()) {
+            patterns.add("/filter?$filterQuery")
+            patterns.add("/anime/?$filterQuery")
+        }
+        if (query.isNotBlank()) {
+            patterns.add("/?s=$qEnc")
+            patterns.add("/search?keyword=$qEnc")
+        }
+        if (genre.isNotBlank() && query.isBlank()) {
+            patterns.add("/genres/${genre.lowercase()}/")
+            patterns.add("/genre/${genre.lowercase()}/")
+        }
+        if (patterns.isEmpty()) return@withContext getHomeSilentFailover()
+
+        for (base in sources) {
             for (pat in patterns) {
                 try {
                     val html = fetchHtml("$base$pat", "$base/")
                     val items = parseCards(html, base)
-                    if (items.isNotEmpty()) {
-                        val matched = if (qWords.isEmpty()) items else items.filter { itm ->
-                            qWords.any { w -> itm.title.lowercase().contains(w) }
+                    if (items.isNotEmpty()) return@withContext items
+                } catch (_: Exception) {
+                }
+            }
+        }
+        emptyList()
+    }
+
+    private fun extractEpisodesFromDoc(doc: org.jsoup.nodes.Document, baseUrl: String): List<EpisodeItem> {
+        val selectors = listOf(
+            ".eplister ul li a",
+            ".episodelist ul li a",
+            "#episode_related li a",
+            ".ep-list a",
+            "#episodes a",
+            "ul.episodes li a",
+            "a[href*=episode]",
+            "a[href*=-ep-]"
+        )
+        val map = LinkedHashMap<String, EpisodeItem>()
+        for (sel in selectors) {
+            for (a in doc.select(sel)) {
+                val epUrl = a.absUrl("href").trim()
+                if (epUrl.isBlank() || !epUrl.startsWith("http") || map.containsKey(epUrl)) continue
+                val numText = a.selectFirst(".epl-num, .num, .ep-num")?.text()?.trim() ?: a.text().trim()
+                val match = Regex("\\d+(?:\\.\\d+)?").find(numText)?.value
+                val num = match ?: "${map.size + 1}"
+                val title = a.selectFirst(".epl-title, .name, .ep-title")?.text()?.trim() ?: ""
+                map[epUrl] = EpisodeItem(epUrl, num, title)
+            }
+            if (map.size >= 2) break
+        }
+
+        if (map.size <= 1) {
+            val dataId = doc.selectFirst("[data-id]")?.attr("data-id")
+                ?: Regex("(?:anime_id|movie_id|data-id)\\s*[:=]\\s*['\"]?(\\d+)['\"]?").find(doc.html())?.groupValues?.get(1)
+            if (!dataId.isNullOrBlank()) {
+                val origin = Regex("^https?://[^/]+").find(baseUrl)?.value ?: ""
+                val ajaxUrls = listOf(
+                    "$origin/wp-admin/admin-ajax.php?action=episode_list&id=$dataId",
+                    "$origin/ajax/episode/list/$dataId"
+                )
+                for (ajaxUrl in ajaxUrls) {
+                    try {
+                        val ajaxHtml = fetchHtml(ajaxUrl, baseUrl)
+                        val ajaxDoc = Jsoup.parse(ajaxHtml, baseUrl)
+                        for (a in ajaxDoc.select("a[href]")) {
+                            val epUrl = a.absUrl("href").trim()
+                            if (epUrl.isBlank() || map.containsKey(epUrl)) continue
+                            val num = Regex("\\d+").find(a.text())?.value ?: "${map.size + 1}"
+                            map[epUrl] = EpisodeItem(epUrl, num, a.text().trim())
                         }
-                        if (matched.isNotEmpty()) return@withContext matched
-                        if (fallback == null) fallback = items
+                        if (map.size > 1) break
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        return map.values.sortedBy { it.number.toFloatOrNull() ?: 9999f }
+    }
+
+    suspend fun getDetails(animeUrl: String): AnimeDetail = withContext(Dispatchers.IO) {
+        val html = fetchHtml(animeUrl, animeUrl)
+        var doc = Jsoup.parse(html, animeUrl)
+        var eps = extractEpisodesFromDoc(doc, animeUrl)
+
+        if (eps.size <= 1) {
+            val seriesLink = doc.selectFirst("a.series, .breadcrumb a[href*=/anime/], .anime-info a[href]")?.absUrl("href")
+                ?: normalizeSeriesUrl(animeUrl)
+            if (seriesLink.isNotBlank() && seriesLink != animeUrl) {
+                try {
+                    val sHtml = fetchHtml(seriesLink, animeUrl)
+                    val sDoc = Jsoup.parse(sHtml, seriesLink)
+                    val sEps = extractEpisodesFromDoc(sDoc, seriesLink)
+                    if (sEps.size > eps.size) {
+                        doc = sDoc
+                        eps = sEps
                     }
                 } catch (_: Exception) {
                 }
             }
         }
-        return@withContext fallback ?: emptyList()
-    }
-
-    suspend fun getDetails(animeUrl: String): AnimeDetail = withContext(Dispatchers.IO) {
-        val html = fetchHtml(animeUrl, animeUrl)
-        val doc = Jsoup.parse(html, animeUrl)
 
         val title = cleanTitle(doc.selectFirst("h1.entry-title, .film-name, h1.title, h1")?.text() ?: "Anime")
-        val desc = doc.selectFirst(".entry-content, .synp, .film-description, .desc, .synopsis")?.text()?.take(600) ?: ""
+        val desc = doc.selectFirst(".entry-content, .synp, .film-description, .desc, .synopsis")?.text()?.take(650) ?: ""
         val img = doc.selectFirst(".thumb img, .film-poster img, .thumbook img, .poster img")
-        val poster = if (img != null) {
-            listOf(img.absUrl("data-src"), img.absUrl("src")).firstOrNull { it.startsWith("http") } ?: ""
-        } else ""
+        val poster = img?.let {
+            listOf(it.absUrl("data-src"), it.absUrl("src")).firstOrNull { u -> u.startsWith("http") }
+        } ?: ""
 
-        val eps = ArrayList<EpisodeItem>()
-        val seen = HashSet<String>()
-        for (a in doc.select(".eplister ul li a, .episodelist ul li a, .ep-list a, #episodes a, ul.episodes li a")) {
-            val epUrl = a.absUrl("href").trim()
-            if (epUrl.isBlank() || seen.contains(epUrl)) continue
-            seen.add(epUrl)
-            val num = a.selectFirst(".epl-num, .num")?.text()?.trim() ?: a.text().trim()
-            val subTitle = a.selectFirst(".epl-title, .name")?.text()?.trim() ?: ""
-            eps.add(EpisodeItem(epUrl, num.ifBlank { "${eps.size + 1}" }, subTitle))
-        }
-        if (eps.isEmpty()) {
-            eps.add(EpisodeItem(animeUrl, "1", "پخش"))
-        }
-
-        AnimeDetail(animeUrl, title, poster, desc, eps)
+        val finalEps = if (eps.isEmpty()) listOf(EpisodeItem(animeUrl, "1", "پخش")) else eps
+        AnimeDetail(animeUrl, title, poster, desc, finalEps)
     }
 
-    suspend fun getWatchTarget(epUrl: String): WatchTarget = withContext(Dispatchers.IO) {
+    suspend fun resolveStream(epUrl: String): StreamSource = withContext(Dispatchers.IO) {
         var embedUrl = epUrl
+        var directStream: String? = null
+        var subUrl: String? = null
         try {
             val html = fetchHtml(epUrl, epUrl)
             val doc = Jsoup.parse(html, epUrl)
             val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src]")
             val src = iframe?.absUrl("src")?.trim() ?: ""
-            if (src.startsWith("http")) {
-                embedUrl = src
+            if (src.startsWith("http")) embedUrl = src
+
+            directStream = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
+            subUrl = Regex("https?://[^\"'\\s<>]+\\.(?:vtt|srt)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
+
+            if (directStream == null && embedUrl.startsWith("http")) {
+                val eHtml = fetchHtml(embedUrl, epUrl)
+                directStream = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(eHtml)?.value
+                if (subUrl == null) {
+                    subUrl = Regex("https?://[^\"'\\s<>]+\\.(?:vtt|srt)(?:\\?[^\"'\\s<>]*)?").find(eHtml)?.value
+                }
             }
         } catch (_: Exception) {
         }
-        WatchTarget(embedUrl, epUrl)
+        StreamSource(directStream, subUrl, embedUrl, epUrl)
     }
 }
