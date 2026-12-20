@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit
 data class LiveConfig(
     val sources: List<String>,
     val subtitlesEnabled: Boolean,
+    val vipEnabled: Boolean,
     val maintenanceMode: Boolean,
     val maintenanceMessage: String,
     val noticeEnabled: Boolean,
@@ -50,6 +51,7 @@ object RemoteConfig {
         return LiveConfig(
             sources = defaultSources,
             subtitlesEnabled = true,
+            vipEnabled = false,
             maintenanceMode = false,
             maintenanceMessage = "",
             noticeEnabled = false,
@@ -94,6 +96,7 @@ object RemoteConfig {
             LiveConfig(
                 sources = finalSources,
                 subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
+                vipEnabled = obj.optBoolean("vip_enabled", false),
                 maintenanceMode = obj.optBoolean("maintenance_mode", false),
                 maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),
                 noticeEnabled = obj.optBoolean("notice_enabled", false),

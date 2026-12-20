@@ -1,22 +1,25 @@
 package com.neoanime.app
 
 import android.annotation.SuppressLint
-import android.app.DownloadManager
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.webkit.*
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
@@ -34,19 +37,187 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class PlayerActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
+    private var mediaPlayer: MediaPlayer? = null
     private var snifferWebView: WebView? = null
     private val streamCaptured = AtomicBoolean(false)
+
+    @Volatile
+    private var capturedStreamUrl: String? = null
+    @Volatile
+    private var capturedReferer: String? = null
     @Volatile
     private var capturedSubtitleUrl: String? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun isPackageInstalled(packageName: String): Boolean = try {
+        packageManager.getPackageInfo(packageName, 0)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun openInExternalPlayer(context: Context, streamUrl: String, preferredPackage: String? = null) {
+        val uri = Uri.parse(streamUrl)
+        val baseIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "video/*")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("title", intent.getStringExtra("title") ?: "Anime")
+            capturedReferer?.let { ref ->
+                putExtra("headers", arrayOf("Referer", ref, "User-Agent", AnimeScraper.UA))
+            }
+        }
+
+        if (preferredPackage != null) {
+            if (!isPackageInstalled(preferredPackage)) {
+                Toast.makeText(context, "این پلیر روی گوشی نصب نیست", Toast.LENGTH_SHORT).show()
+                return
+            }
+            try {
+                startActivity(baseIntent.setPackage(preferredPackage))
+                return
+            } catch (_: ActivityNotFoundException) {
+            }
+        }
+
+        try {
+            startActivity(Intent.createChooser(baseIntent, "انتخاب پلیر ویدیو"))
+        } catch (_: Exception) {
+            Toast.makeText(context, "پلیر مناسبی روی گوشی پیدا نشد", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun switchToSecondaryInternalPlayer(
+        streamUrl: String,
+        playerView: PlayerView,
+        surfaceView: SurfaceView,
+        loadingOverlay: View
+    ) {
+        exoPlayer?.playWhenReady = false
+        playerView.visibility = View.GONE
+        surfaceView.visibility = View.VISIBLE
+        loadingOverlay.visibility = View.GONE
+
+        releaseMediaPlayer()
+
+        val headers = HashMap<String, String>().apply {
+            put("User-Agent", AnimeScraper.UA)
+            capturedReferer?.let { put("Referer", it) }
+        }
+
+        fun prepareOnSurface(holder: SurfaceHolder) {
+            try {
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .build()
+                    )
+                    setDisplay(holder)
+                    setDataSource(this@PlayerActivity, Uri.parse(streamUrl), headers)
+                    setOnPreparedListener { it.start() }
+                    setOnErrorListener { _, _, _ ->
+                        Toast.makeText(this@PlayerActivity, "پلیر داخلی ۲ نتوانست این استریم را باز کند", Toast.LENGTH_SHORT).show()
+                        true
+                    }
+                    prepareAsync()
+                }
+                mediaPlayer = mp
+            } catch (_: Exception) {
+                Toast.makeText(this, "خطا در راه‌اندازی پلیر داخلی ۲", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val holder = surfaceView.holder
+        if (holder.surface != null && holder.surface.isValid) {
+            prepareOnSurface(holder)
+        } else {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) {
+                    holder.removeCallback(this)
+                    prepareOnSurface(h)
+                }
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                override fun surfaceDestroyed(h: SurfaceHolder) {}
+            })
+        }
+    }
+
+    private fun showPlayerPickerDialog(
+        playerView: PlayerView,
+        surfaceView: SurfaceView,
+        loadingOverlay: View
+    ) {
+        val currentUrl = capturedStreamUrl
+        val options = arrayOf(
+            "پلیر داخلی ۱ (ExoPlayer)",
+            "پلیر داخلی ۲ (MediaPlayer)",
+            "MX Player",
+            "VLC",
+            "سایر پلیرهای گوشی"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("انتخاب پلیر پخش")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (!currentUrl.isNullOrBlank()) {
+                            releaseMediaPlayer()
+                            surfaceView.visibility = View.GONE
+                            loadingOverlay.visibility = View.GONE
+                            playerView.visibility = View.VISIBLE
+                            exoPlayer?.playWhenReady = true
+                        } else {
+                            Toast.makeText(this, "هنوز استریم مستقیم آماده نشده است", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    1 -> {
+                        if (!currentUrl.isNullOrBlank()) {
+                            switchToSecondaryInternalPlayer(currentUrl, playerView, surfaceView, loadingOverlay)
+                        } else {
+                            Toast.makeText(this, "هنوز استریم مستقیم آماده نشده است", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    2 -> {
+                        if (currentUrl.isNullOrBlank()) {
+                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) {
+                                "com.mxtech.videoplayer.pro"
+                            } else {
+                                "com.mxtech.videoplayer.ad"
+                            }
+                            openInExternalPlayer(this, currentUrl, pkg)
+                        }
+                    }
+                    3 -> {
+                        if (currentUrl.isNullOrBlank()) {
+                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                        } else {
+                            openInExternalPlayer(this, currentUrl, "org.videolan.vlc")
+                        }
+                    }
+                    4 -> {
+                        if (currentUrl.isNullOrBlank()) {
+                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                        } else {
+                            openInExternalPlayer(this, currentUrl, null)
+                        }
+                    }
+                }
+            }
+            .show()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val epUrl = intent.getStringExtra("ep_url") ?: return finish()
-        val title = intent.getStringExtra("title") ?: "KuroStream"
         val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true)
+        capturedReferer = epUrl
 
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -73,39 +244,58 @@ class PlayerActivity : ComponentActivity() {
         val playerView = PlayerView(this).apply {
             useController = true
             setShowSubtitleButton(true)
+            visibility = View.GONE
         }
-        root.addView(playerView, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        root.addView(
+            playerView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
 
-        val loadingBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        val surfaceView = SurfaceView(this).apply { visibility = View.GONE }
+        root.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        val loadingOverlay = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#FF0B0E14"))
         }
         val spinner = ProgressBar(this)
-        val statusTxt = TextView(this).apply {
-            text = "در حال استخراج استریم مستقیم ویدیو..."
+        loadingOverlay.addView(
+            spinner,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        )
+        root.addView(
+            loadingOverlay,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        val pickerBtn = Button(this).apply {
+            text = "پلیرها"
+            setBackgroundColor(Color.parseColor("#C81047"))
             setTextColor(Color.WHITE)
-            textSize = 14f
-            setPadding(0, 24, 0, 0)
+            setOnClickListener { showPlayerPickerDialog(playerView, surfaceView, loadingOverlay) }
         }
-        loadingBox.addView(spinner)
-        loadingBox.addView(statusTxt)
-        root.addView(loadingBox, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        root.addView(
+            pickerBtn,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                setMargins(0, 24, 24, 0)
+            }
+        )
 
         setContentView(root)
 
         fun startNativePlayback(streamUrl: String, headers: Map<String, String>) {
+            capturedStreamUrl = streamUrl
+            headers["Referer"]?.let { capturedReferer = it }
+
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 snifferWebView?.stopLoading()
                 snifferWebView?.destroy()
                 snifferWebView = null
+
+                playerView.visibility = View.VISIBLE
 
                 val safeHeaders = HashMap<String, String>()
                 headers["Referer"]?.let { safeHeaders["Referer"] = it }
@@ -143,38 +333,27 @@ class PlayerActivity : ComponentActivity() {
                     player.setMediaItem(itemBuilder.build())
                     player.prepare()
                     player.playWhenReady = true
-                    loadingBox.visibility = View.GONE
-
-                    val dlBtn = Button(this@PlayerActivity).apply {
-                        text = "⬇ دانلود"
-                        setBackgroundColor(Color.parseColor("#C81047"))
-                        setTextColor(Color.WHITE)
-                        setOnClickListener {
-                            val safe = title.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                            val req = DownloadManager.Request(Uri.parse(streamUrl))
-                                .setTitle("$safe.mp4")
-                                .addRequestHeader("Referer", safeHeaders["Referer"] ?: epUrl)
-                                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "$safe.mp4")
-                            dm.enqueue(req)
-                            Toast.makeText(this@PlayerActivity, "دانلود شروع شد", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    root.addView(dlBtn, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                        Gravity.TOP or Gravity.END
-                    ).apply { setMargins(0, 24, 24, 0) })
+                    loadingOverlay.visibility = View.GONE
                 }
             }
         }
 
         sniffer.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url?.toString() ?: return true
+                val low = u.lowercase()
+                if (low.contains(".m3u8") || low.contains(".mp4")) {
+                    if (streamCaptured.compareAndSet(false, true)) {
+                        startNativePlayback(u, request.requestHeaders ?: emptyMap())
+                    }
+                }
+                return true
+            }
+
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val u = request?.url?.toString() ?: return null
                 val low = u.lowercase()
-                if (listOf("doubleclick", "popads", "adsterra", "exoclick", "mgid", "google-analytics").any { low.contains(it) }) {
+                if (listOf("doubleclick", "popads", "adsterra", "exoclick", "mgid", "google-analytics", "histats").any { low.contains(it) }) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if ((low.contains(".vtt") || low.contains(".srt")) && capturedSubtitleUrl == null) {
@@ -182,15 +361,14 @@ class PlayerActivity : ComponentActivity() {
                 }
                 val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4")) && !low.contains(".ts") && !low.contains("ads")
                 if (isVideoStream && streamCaptured.compareAndSet(false, true)) {
-                    val hdrs = request.requestHeaders ?: emptyMap()
-                    startNativePlayback(u, hdrs)
+                    startNativePlayback(u, request.requestHeaders ?: emptyMap())
                 }
                 return super.shouldInterceptRequest(view, request)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 view?.evaluateJavascript(
-                    "(function(){try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid,button');if(b)b.click();}catch(e){}})();",
+                    "(function(){try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid');if(b)b.click();}catch(e){}})();",
                     null
                 )
             }
@@ -198,6 +376,7 @@ class PlayerActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val (directHint, embedUrl, ref) = AnimeScraper.getEmbedAndDirectHints(epUrl)
+            capturedReferer = ref
             if (!directHint.isNullOrBlank() && streamCaptured.compareAndSet(false, true)) {
                 startNativePlayback(directHint, mapOf("Referer" to ref))
                 return@launch
@@ -206,16 +385,26 @@ class PlayerActivity : ComponentActivity() {
 
             mainHandler.postDelayed({
                 if (!streamCaptured.get() && !isFinishing && !isDestroyed) {
-                    statusTxt.text = "استریم مستقیم از سرور فعلی پیدا نشد. لطفاً دوباره امتحان کنید."
                     spinner.visibility = View.GONE
+                    showPlayerPickerDialog(playerView, surfaceView, loadingOverlay)
                 }
-            }, 16000)
+            }, 9000)
         }
+    }
+
+    private fun releaseMediaPlayer() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        mediaPlayer?.release()
+        mediaPlayer = null
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         exoPlayer?.release()
+        releaseMediaPlayer()
         snifferWebView?.destroy()
         super.onDestroy()
     }

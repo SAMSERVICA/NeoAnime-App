@@ -101,7 +101,7 @@ fun KuroStreamApp() {
     val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE) }
 
-    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
+    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", true)) }
     val primary = Color(0xFFC81047)
     val bgColor = if (darkMode) Color(0xFF0E1016) else Color(0xFFF7F8FA)
     val cardBg = if (darkMode) Color(0xFF191C26) else Color(0xFFFFFFFF)
@@ -117,7 +117,7 @@ fun KuroStreamApp() {
     }
 
     MaterialTheme(colorScheme = colorScheme) {
-        var activeTab by remember { mutableIntStateOf(2) } // 0=پروفایل, 1=جستجو, 2=خانه, 3=لیست من, 4=تنظیمات
+        var activeTab by remember { mutableIntStateOf(2) }
         var advancedSearchMode by remember { mutableStateOf(false) }
         var myListTab by remember { mutableIntStateOf(0) }
 
@@ -126,6 +126,7 @@ fun KuroStreamApp() {
         var showAuthDialog by remember { mutableStateOf(false) }
         var pendingAnime by remember { mutableStateOf<AnimeItem?>(null) }
 
+        var usernameInput by remember { mutableStateOf("") }
         var emailInput by remember { mutableStateOf("") }
         var passInput by remember { mutableStateOf("") }
         var isRegisterMode by remember { mutableStateOf(true) }
@@ -148,9 +149,7 @@ fun KuroStreamApp() {
         var selGenre by remember { mutableStateOf("" to "همه ژانرها") }
         var selStatus by remember { mutableStateOf("" to "همه وضعیت‌ها") }
         var selType by remember { mutableStateOf("" to "همه نوع‌ها") }
-        var selScore by remember { mutableStateOf("" to "همه امتیازها") }
-        var selYear by remember { mutableStateOf("" to "همه سال‌ها") }
-        var selOrder by remember { mutableStateOf("popularity" to "محبوب‌ترین") }
+        var selOrder by remember { mutableStateOf("popular" to "محبوب‌ترین") }
 
         var loading by remember { mutableStateOf(false) }
         var searchEmptyMsg by remember { mutableStateOf<String?>(null) }
@@ -227,8 +226,6 @@ fun KuroStreamApp() {
                         genreName = selGenre.first,
                         status = selStatus.first,
                         type = selType.first,
-                        minScore = selScore.first,
-                        year = selYear.first,
                         orderBy = selOrder.first
                     )
                     searchResults = res
@@ -242,40 +239,48 @@ fun KuroStreamApp() {
         }
 
         LaunchedEffect(Unit) {
-            launch {
-                val cfg = RemoteConfig.fetchOrFallback()
-                liveConfig = cfg
-                if (cfg.noticeEnabled && cfg.noticeText.isNotBlank()) showNotice = true
-                if (authToken.isNotBlank()) refreshCloudLibrary(authToken)
-            }
+            val cfg = RemoteConfig.fetchOrFallback()
+            liveConfig = cfg
+            if (cfg.noticeEnabled && cfg.noticeText.isNotBlank()) showNotice = true
+            if (authToken.isNotBlank()) refreshCloudLibrary(authToken)
             loadHome()
         }
 
         Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
-            // پاپ‌آپ مستقیم ثبت‌نام و ورود (دقیقاً مشابه انیمه‌گیت — بدون کد ۶ رقمی)
             if (showAuthDialog) {
                 AlertDialog(
                     onDismissRequest = { if (!authLoading) { showAuthDialog = false; pendingAnime = null } },
                     containerColor = cardBg,
                     title = {
-                        Text(
-                            if (isRegisterMode) "ساخت حساب کاربری" else "ورود به حساب کاربری",
-                            color = primary,
-                            fontWeight = FontWeight.Black
-                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { isRegisterMode = true; authMsg = null },
+                                colors = ButtonDefaults.buttonColors(containerColor = if (isRegisterMode) primary else inputBg),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("ثبت‌نام", color = if (isRegisterMode) Color.White else textMain) }
+                            Button(
+                                onClick = { isRegisterMode = false; authMsg = null },
+                                colors = ButtonDefaults.buttonColors(containerColor = if (!isRegisterMode) primary else inputBg),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("ورود", color = if (!isRegisterMode) Color.White else textMain) }
+                        }
                     },
                     text = {
                         Column {
-                            Text(
-                                "برای تماشای انیمه‌ها و ذخیره لیست من وارد حساب خود شوید.",
-                                color = textSub,
-                                fontSize = 12.5.sp
-                            )
-                            Spacer(Modifier.height(10.dp))
+                            if (isRegisterMode) {
+                                OutlinedTextField(
+                                    value = usernameInput,
+                                    onValueChange = { usernameInput = it },
+                                    label = { Text("نام کاربری") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
                             OutlinedTextField(
                                 value = emailInput,
                                 onValueChange = { emailInput = it },
-                                label = { Text("جیمیل / ایمیل") },
+                                label = { Text("ایمیل / جیمیل") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                                 modifier = Modifier.fillMaxWidth()
@@ -300,6 +305,11 @@ fun KuroStreamApp() {
                             enabled = !authLoading,
                             onClick = {
                                 val em = emailInput.trim()
+                                val un = usernameInput.trim()
+                                if (isRegisterMode && un.length < 2) {
+                                    authMsg = "نام کاربری باید حداقل ۲ کاراکتر باشد"
+                                    return@Button
+                                }
                                 if (!em.contains("@") || !em.contains(".")) {
                                     authMsg = "لطفاً یک ایمیل معتبر وارد کنید"
                                     return@Button
@@ -313,7 +323,7 @@ fun KuroStreamApp() {
                                     authMsg = null
                                     try {
                                         val (tok, prof) = if (isRegisterMode) {
-                                            AuthApi.register(em, passInput)
+                                            AuthApi.register(un, em, passInput)
                                         } else {
                                             AuthApi.login(em, passInput)
                                         }
@@ -322,7 +332,7 @@ fun KuroStreamApp() {
                                         userProfile = prof
                                         showAuthDialog = false
                                         refreshCloudLibrary(tok)
-                                        Toast.makeText(ctx, "خوش آمدید ${prof.email}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(ctx, "خوش آمدید ${prof.username}", Toast.LENGTH_SHORT).show()
                                         val target = pendingAnime
                                         pendingAnime = null
                                         if (target != null) openAnime(target)
@@ -333,21 +343,14 @@ fun KuroStreamApp() {
                                     }
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = primary)
+                            colors = ButtonDefaults.buttonColors(containerColor = primary),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             if (authLoading) {
                                 CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             } else {
-                                Text(if (isRegisterMode) "ثبت‌نام" else "ورود", color = Color.White)
+                                Text(if (isRegisterMode) "ساخت حساب کاربری" else "ورود به حساب", color = Color.White)
                             }
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(
-                            enabled = !authLoading,
-                            onClick = { isRegisterMode = !isRegisterMode; authMsg = null }
-                        ) {
-                            Text(if (isRegisterMode) "حساب دارم (ورود)" else "ثبت‌نام جدید", color = textMain)
                         }
                     }
                 )
@@ -411,51 +414,41 @@ fun KuroStreamApp() {
                             modifier = Modifier.width(110.dp).height(160.dp).clip(RoundedCornerShape(12.dp))
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column {
-                            if (detail.score.isNotBlank()) {
-                                Text("★ ${detail.score}  |  ${detail.year}", color = primary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Spacer(Modifier.height(6.dp))
-                            }
-                            Text(detail.description, color = textSub, fontSize = 12.5.sp, maxLines = 7, overflow = TextOverflow.Ellipsis)
-                        }
+                        Text(detail.description, color = textSub, fontSize = 12.5.sp, maxLines = 7, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.height(16.dp))
                     Text("قسمت‌ها (${detail.episodes.size})", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     Spacer(Modifier.height(8.dp))
-                    if (detail.episodes.isEmpty()) {
-                        Text("هنوز قسمتی روی سرورهای منبع برای این انیمه پیدا نشد.", color = textSub, fontSize = 13.sp)
-                    } else {
-                        detail.episodes.forEach { ep ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(cardBg)
-                                    .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        if (authToken.isBlank()) {
-                                            showAuthDialog = true
-                                            return@clickable
-                                        }
-                                        scope.launch {
-                                            AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
-                                            refreshCloudLibrary(authToken)
-                                        }
-                                        val intent = Intent(ctx, PlayerActivity::class.java).apply {
-                                            putExtra("ep_url", ep.url)
-                                            putExtra("title", "${detail.title} Ep ${ep.number}")
-                                            putExtra("subtitles_enabled", liveConfig.subtitlesEnabled)
-                                        }
-                                        ctx.startActivity(intent)
+                    detail.episodes.forEach { ep ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(cardBg)
+                                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    if (authToken.isBlank()) {
+                                        showAuthDialog = true
+                                        return@clickable
                                     }
-                                    .padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("قسمت ${ep.number}", color = textMain, fontWeight = FontWeight.SemiBold)
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = primary)
-                            }
+                                    scope.launch {
+                                        AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
+                                        refreshCloudLibrary(authToken)
+                                    }
+                                    val intent = Intent(ctx, PlayerActivity::class.java).apply {
+                                        putExtra("ep_url", ep.url)
+                                        putExtra("title", "${detail.title} Ep ${ep.number}")
+                                        putExtra("subtitles_enabled", liveConfig.subtitlesEnabled)
+                                    }
+                                    ctx.startActivity(intent)
+                                }
+                                .padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("قسمت ${ep.number}", color = textMain, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = primary)
                         }
                     }
                 }
@@ -477,11 +470,7 @@ fun KuroStreamApp() {
                         when {
                             homeLoading -> {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        CircularProgressIndicator(color = primary)
-                                        Spacer(Modifier.height(10.dp))
-                                        Text("در حال بارگذاری انیمه‌ها...", color = textSub, fontSize = 13.sp)
-                                    }
+                                    CircularProgressIndicator(color = primary)
                                 }
                             }
                             homeError != null -> {
@@ -519,80 +508,31 @@ fun KuroStreamApp() {
                                 Spacer(Modifier.width(40.dp))
                             }
                             Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
-                                CompactSearchBox(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
-                                    placeholder = "عنوان انیمه ...",
-                                    inputBg = cardBg,
-                                    borderColor = borderColor,
-                                    textMain = textMain,
-                                    textSub = textSub,
-                                    onSearch = { executeSearch() }
-                                )
+                                CompactSearchBox(searchQuery, { searchQuery = it }, "عنوان انیمه ...", cardBg, borderColor, textMain, textSub) { executeSearch() }
                                 Spacer(Modifier.height(14.dp))
-                                Text("فیلترهای خود را انتخاب کنید.", color = textSub, fontSize = 12.5.sp)
-                                Spacer(Modifier.height(10.dp))
-
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     FilterDropdownCard(
-                                        label = "ژانرها",
-                                        selectedText = selGenre.second,
-                                        icon = Icons.Default.GridView,
-                                        options = listOf("" to "همه ژانرها", "Action" to "اکشن", "Fantasy" to "فانتزی", "Adventure" to "ماجراجویی", "Sci-Fi" to "علمی‌تخیلی", "Romance" to "عاشقانه", "Comedy" to "کمدی", "Drama" to "درام", "Horror" to "ترسناک", "Sports" to "ورزشی"),
-                                        onSelect = { selGenre = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
+                                        "ژانرها", selGenre.second, Icons.Default.GridView,
+                                        listOf("" to "همه ژانرها", "action" to "اکشن", "fantasy" to "فانتزی", "adventure" to "ماجراجویی", "sci-fi" to "علمی‌تخیلی", "romance" to "عاشقانه", "comedy" to "کمدی", "drama" to "درام"),
+                                        { selGenre = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                     )
                                     FilterDropdownCard(
-                                        label = "وضعیت",
-                                        selectedText = selStatus.second,
-                                        icon = Icons.Default.Visibility,
-                                        options = listOf("" to "همه وضعیت‌ها", "RELEASING" to "در حال پخش", "FINISHED" to "پایان‌یافته", "NOT_YET_RELEASED" to "به‌زودی"),
-                                        onSelect = { selStatus = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
+                                        "وضعیت", selStatus.second, Icons.Default.Visibility,
+                                        listOf("" to "همه وضعیت‌ها", "ongoing" to "در حال پخش", "completed" to "پایان‌یافته"),
+                                        { selStatus = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                     )
                                 }
                                 Spacer(Modifier.height(10.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     FilterDropdownCard(
-                                        label = "نوع",
-                                        selectedText = selType.second,
-                                        icon = Icons.Default.Tv,
-                                        options = listOf("" to "همه نوع‌ها", "TV" to "سریالی (TV)", "MOVIE" to "سینمایی", "OVA" to "OVA", "ONA" to "ONA"),
-                                        onSelect = { selType = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
+                                        "نوع", selType.second, Icons.Default.Tv,
+                                        listOf("" to "همه نوع‌ها", "TV" to "سریالی", "Movie" to "سینمایی", "OVA" to "OVA"),
+                                        { selType = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                     )
                                     FilterDropdownCard(
-                                        label = "امتیاز",
-                                        selectedText = selScore.second,
-                                        icon = Icons.Default.Star,
-                                        options = listOf("" to "همه امتیازها", "8" to "بالای ۸", "7" to "بالای ۷", "6" to "بالای ۶"),
-                                        onSelect = { selScore = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    FilterDropdownCard(
-                                        label = "سال",
-                                        selectedText = selYear.second,
-                                        icon = Icons.Default.DateRange,
-                                        options = listOf("" to "همه سال‌ها", "2026" to "2026", "2025" to "2025", "2024" to "2024", "2023" to "2023", "2022" to "2022", "2020" to "2020"),
-                                        onSelect = { selYear = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    FilterDropdownCard(
-                                        label = "مرتب‌سازی",
-                                        selectedText = selOrder.second,
-                                        icon = Icons.Default.SwapVert,
-                                        options = listOf("popularity" to "محبوب‌ترین", "score" to "بالاترین امتیاز", "start_date" to "جدیدترین", "favorites" to "بیشترین علاقه‌مندی"),
-                                        onSelect = { selOrder = it },
-                                        cardBg = cardBg, borderColor = borderColor, textMain = textMain, textSub = textSub,
-                                        modifier = Modifier.weight(1f)
+                                        "مرتب‌سازی", selOrder.second, Icons.Default.SwapVert,
+                                        listOf("popular" to "محبوب‌ترین", "update" to "جدیدترین", "latest" to "تازه‌اضافه‌شده"),
+                                        { selOrder = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                     )
                                 }
                                 Spacer(Modifier.height(18.dp))
@@ -601,29 +541,17 @@ fun KuroStreamApp() {
                                     colors = ButtonDefaults.buttonColors(containerColor = primary),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth().height(48.dp)
-                                ) {
-                                    Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                }
+                                ) { Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp) }
                             }
                         } else {
                             Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                                CompactSearchBox(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
-                                    placeholder = "جستجو سریع (انیمه خود را بنویسید) ...",
-                                    inputBg = inputBg,
-                                    borderColor = borderColor,
-                                    textMain = textMain,
-                                    textSub = textSub,
-                                    onSearch = { executeSearch() }
-                                )
+                                CompactSearchBox(searchQuery, { searchQuery = it }, "جستجو سریع (انیمه خود را بنویسید) ...", inputBg, borderColor, textMain, textSub) { executeSearch() }
                                 Spacer(Modifier.height(14.dp))
                                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                     Button(
                                         onClick = { advancedSearchMode = true },
                                         colors = ButtonDefaults.buttonColors(containerColor = primary),
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp)
+                                        shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Icon(Icons.Default.FilterList, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(8.dp))
@@ -632,13 +560,9 @@ fun KuroStreamApp() {
                                 }
                                 Spacer(Modifier.height(14.dp))
                                 if (loading) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(color = primary)
-                                    }
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = primary) }
                                 } else if (searchEmptyMsg != null) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(searchEmptyMsg!!, color = textSub)
-                                    }
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(searchEmptyMsg!!, color = textSub) }
                                 } else if (searchResults.isNotEmpty()) {
                                     LazyVerticalGrid(
                                         columns = GridCells.Fixed(2),
@@ -659,10 +583,7 @@ fun KuroStreamApp() {
                         Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
                             Text("لیست من", color = textMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                             Spacer(Modifier.height(12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf(0 to "انیمه", 1 to "تاریخچه انیمه").forEach { (idx, label) ->
                                     val on = myListTab == idx
                                     Box(
@@ -672,66 +593,33 @@ fun KuroStreamApp() {
                                             .border(1.dp, if (on) primary else borderColor, RoundedCornerShape(10.dp))
                                             .clickable { myListTab = idx }
                                             .padding(horizontal = 18.dp, vertical = 9.dp)
-                                    ) {
-                                        Text(label, color = if (on) Color.White else textMain, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    }
+                                    ) { Text(label, color = if (on) Color.White else textMain, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
                                 }
                             }
                             Spacer(Modifier.height(12.dp))
-                            CompactSearchBox(
-                                value = myListFilterText,
-                                onValueChange = { myListFilterText = it },
-                                placeholder = "جستجو در لیست من ...",
-                                inputBg = cardBg,
-                                borderColor = borderColor,
-                                textMain = textMain,
-                                textSub = textSub,
-                                onSearch = {}
-                            )
+                            CompactSearchBox(myListFilterText, { myListFilterText = it }, "جستجو در لیست من ...", cardBg, borderColor, textMain, textSub) {}
                             Spacer(Modifier.height(12.dp))
                             if (myListTab == 0) {
                                 val filtered = favorites.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
                                 if (filtered.isEmpty()) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text("لیست علاقه‌مندی‌ها خالی است.", color = textSub)
-                                    }
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("لیست علاقه‌مندی‌ها خالی است.", color = textSub) }
                                 } else {
-                                    LazyVerticalGrid(
-                                        columns = GridCells.Fixed(2),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        items(filtered) { anime ->
-                                            AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) }
-                                        }
+                                    LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        items(filtered) { anime -> AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) } }
                                     }
                                 }
                             } else {
                                 val filteredH = history.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
                                 if (filteredH.isEmpty()) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text("تاریخچه تماشایی ثبت نشده است.", color = textSub)
-                                    }
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("تاریخچه تماشایی ثبت نشده است.", color = textSub) }
                                 } else {
                                     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                                         filteredH.forEach { h ->
                                             Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 4.dp)
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .background(cardBg)
-                                                    .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-                                                    .clickable { openAnime(AnimeItem(h.url, h.title, h.poster)) }
-                                                    .padding(10.dp),
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { openAnime(AnimeItem(h.url, h.title, h.poster)) }.padding(10.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                AsyncImage(
-                                                    model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
-                                                    contentDescription = h.title,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.width(54.dp).height(72.dp).clip(RoundedCornerShape(10.dp))
-                                                )
+                                                AsyncImage(model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(), contentDescription = h.title, contentScale = ContentScale.Crop, modifier = Modifier.width(54.dp).height(72.dp).clip(RoundedCornerShape(10.dp)))
                                                 Spacer(Modifier.width(12.dp))
                                                 Column {
                                                     Text(h.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -748,69 +636,47 @@ fun KuroStreamApp() {
                     0 -> {
                         Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                             Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp))
-                                    .background(primary)
-                                    .padding(top = 28.dp, bottom = 22.dp, start = 20.dp, end = 20.dp),
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)).background(primary).padding(top = 28.dp, bottom = 22.dp, start = 20.dp, end = 20.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Box(
-                                    modifier = Modifier.size(78.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
+                                Box(modifier = Modifier.size(78.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
                                     Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(44.dp))
                                 }
                                 Spacer(Modifier.height(10.dp))
-                                Text(
-                                    userProfile?.email?.substringBefore("@") ?: "کاربر مهمان",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Black,
-                                    fontSize = 18.sp
-                                )
-                                Text(
-                                    userProfile?.email ?: "برای همگام‌سازی و تماشا وارد حساب شوید",
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontSize = 13.sp
-                                )
-                                Spacer(Modifier.height(18.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Default.Star, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
-                                        Spacer(Modifier.width(8.dp))
-                                        Column {
-                                            Text("نوع اشتراک", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
-                                            Text(if (userProfile?.isVip == true) "VIP ویژه" else "رایگان", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text(userProfile?.username ?: "کاربر مهمان", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp)
+                                Text(userProfile?.email ?: "برای تماشا وارد حساب شوید", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                                Spacer(Modifier.height(16.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                                    if (liveConfig.vipEnabled) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Star, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Column {
+                                                Text("نوع اشتراک", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
+                                                Text(if (userProfile?.isVip == true) "ویژه (VIP)" else "رایگان", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                            }
                                         }
                                     }
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Text("وضعیت حساب", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
-                                        Text(if (userProfile != null) "متصل به ابری ✓" else "وارد نشده", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text(if (userProfile != null) "فعال ✓" else "وارد نشده", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     }
                                 }
                             }
 
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (userProfile == null) {
-                                    ProfileMenuRow(Icons.Default.Person, "ورود یا ثبت‌نام با ایمیل", cardBg, borderColor, textMain, textSub) {
+                                    ProfileMenuRow(Icons.Default.Person, "ورود یا ثبت‌نام", cardBg, borderColor, textMain, textSub) {
                                         authMsg = null
                                         showAuthDialog = true
                                     }
                                 } else {
-                                    ProfileMenuRow(Icons.Default.ShoppingCart, "خرید یا تمدید اشتراک VIP", cardBg, borderColor, textMain, textSub) {
-                                        Toast.makeText(ctx, "برای فعال‌سازی VIP با پشتیبانی تماس بگیرید", Toast.LENGTH_SHORT).show()
+                                    if (liveConfig.vipEnabled) {
+                                        ProfileMenuRow(Icons.Default.ShoppingCart, "خرید یا تمدید اشتراک VIP", cardBg, borderColor, textMain, textSub) {
+                                            Toast.makeText(ctx, "بخش اشتراک به‌زودی فعال می‌شود", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                    ProfileMenuRow(Icons.Default.Favorite, "لیست‌های من (${favorites.size})", cardBg, borderColor, textMain, textSub) {
-                                        activeTab = 3
-                                    }
-                                    ProfileMenuRow(Icons.Default.Refresh, "بروزرسانی وضعیت اشتراک", cardBg, borderColor, textMain, textSub) {
-                                        refreshCloudLibrary(authToken)
-                                        Toast.makeText(ctx, "اطلاعات حساب بروزرسانی شد", Toast.LENGTH_SHORT).show()
-                                    }
+                                    ProfileMenuRow(Icons.Default.Favorite, "لیست‌های من (${favorites.size})", cardBg, borderColor, textMain, textSub) { activeTab = 3 }
                                     ProfileMenuRow(Icons.Default.ExitToApp, "خروج از حساب کاربری", cardBg, borderColor, primary, primary) {
                                         prefs.edit().remove("auth_token").apply()
                                         authToken = ""
@@ -835,13 +701,7 @@ fun KuroStreamApp() {
                                     Text("حالت شب (Dark Mode)", color = textMain, fontWeight = FontWeight.Bold)
                                     Text("تغییر رنگ پس‌زمینه اپلیکیشن", color = textSub, fontSize = 12.sp)
                                 }
-                                Switch(
-                                    checked = darkMode,
-                                    onCheckedChange = {
-                                        darkMode = it
-                                        prefs.edit().putBoolean("dark_mode", it).apply()
-                                    }
-                                )
+                                Switch(checked = darkMode, onCheckedChange = { darkMode = it; prefs.edit().putBoolean("dark_mode", it).apply() })
                             }
                         }
                     }
@@ -849,21 +709,13 @@ fun KuroStreamApp() {
             }
 
             if (loading && activeTab != 1) {
-                Box(
-                    modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)),
-                    contentAlignment = Alignment.Center
-                ) {
+                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = primary)
                 }
             }
 
             Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(cardBg)
-                    .border(1.dp, borderColor)
-                    .padding(vertical = 8.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(cardBg).border(1.dp, borderColor).padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -877,10 +729,7 @@ fun KuroStreamApp() {
                     val on = activeTab == idx
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.clickable {
-                            activeTab = idx
-                            if (idx != 1) advancedSearchMode = false
-                        }.padding(horizontal = 8.dp, vertical = 2.dp)
+                        modifier = Modifier.clickable { activeTab = idx; if (idx != 1) advancedSearchMode = false }.padding(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Icon(icon, contentDescription = label, tint = if (on) primary else textSub, modifier = Modifier.size(22.dp))
                         Spacer(Modifier.height(2.dp))
@@ -893,41 +742,17 @@ fun KuroStreamApp() {
 }
 
 @Composable
-private fun CompactSearchBox(
-    value: String,
-    onValueChange: (String) -> Unit,
-    placeholder: String,
-    inputBg: Color,
-    borderColor: Color,
-    textMain: Color,
-    textSub: Color,
-    onSearch: () -> Unit
-) {
+private fun CompactSearchBox(value: String, onValueChange: (String) -> Unit, placeholder: String, inputBg: Color, borderColor: Color, textMain: Color, textSub: Color, onSearch: () -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(46.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(inputBg)
-            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp),
+        modifier = Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(12.dp)).background(inputBg).border(1.dp, borderColor, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            Icons.Default.Search,
-            contentDescription = null,
-            tint = textSub,
-            modifier = Modifier.size(20.dp).clickable { onSearch() }
-        )
+        Icon(Icons.Default.Search, contentDescription = null, tint = textSub, modifier = Modifier.size(20.dp).clickable { onSearch() })
         Spacer(Modifier.width(8.dp))
         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (value.isEmpty()) {
-                Text(placeholder, color = textSub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+            if (value.isEmpty()) Text(placeholder, color = textSub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
+                value = value, onValueChange = onValueChange, singleLine = true,
                 textStyle = TextStyle(color = textMain, fontSize = 13.5.sp),
                 cursorBrush = SolidColor(Color(0xFFC81047)),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -935,185 +760,69 @@ private fun CompactSearchBox(
                 modifier = Modifier.fillMaxWidth()
             )
         }
-        if (value.isNotEmpty()) {
-            Icon(
-                Icons.Default.Close,
-                contentDescription = null,
-                tint = textSub,
-                modifier = Modifier.size(18.dp).clickable { onValueChange("") }
-            )
-        }
+        if (value.isNotEmpty()) Icon(Icons.Default.Close, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp).clickable { onValueChange("") })
     }
 }
 
 @Composable
-private fun FilterDropdownCard(
-    label: String,
-    selectedText: String,
-    icon: ImageVector,
-    options: List<Pair<String, String>>,
-    onSelect: (Pair<String, String>) -> Unit,
-    cardBg: Color,
-    borderColor: Color,
-    textMain: Color,
-    textSub: Color,
-    modifier: Modifier = Modifier
-) {
+private fun FilterDropdownCard(label: String, selectedText: String, icon: ImageVector, options: List<Pair<String, String>>, onSelect: (Pair<String, String>) -> Unit, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, modifier: Modifier = Modifier) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier = modifier) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(cardBg)
-                .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-                .clickable { expanded = true }
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(12.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(12.dp)).clickable { expanded = true }.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 Icon(icon, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    if (selectedText.startsWith("همه")) label else selectedText,
-                    color = textMain,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Text(if (selectedText.startsWith("همه")) label else selectedText, color = textMain, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { opt ->
-                DropdownMenuItem(
-                    text = { Text(opt.second) },
-                    onClick = { onSelect(opt); expanded = false }
-                )
-            }
+            options.forEach { opt -> DropdownMenuItem(text = { Text(opt.second) }, onClick = { onSelect(opt); expanded = false }) }
         }
     }
 }
 
 @Composable
-private fun AnimeCarouselSection(
-    title: String,
-    list: List<AnimeItem>,
-    cardBg: Color,
-    borderColor: Color,
-    textMain: Color,
-    textSub: Color,
-    primary: Color,
-    onClick: (AnimeItem) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+private fun AnimeCarouselSection(title: String, list: List<AnimeItem>, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, primary: Color, onClick: (AnimeItem) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(title, color = textMain, fontWeight = FontWeight.Black, fontSize = 16.sp)
         Icon(Icons.Default.ArrowBack, contentDescription = null, tint = primary, modifier = Modifier.size(20.dp))
     }
-    LazyRow(
-        contentPadding = PaddingValues(horizontal = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        items(list) { anime ->
-            AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.width(142.dp)) { onClick(anime) }
-        }
+    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        items(list) { anime -> AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.width(142.dp)) { onClick(anime) } }
     }
 }
 
 @Composable
-private fun AnimeGridCard(
-    anime: AnimeItem,
-    cardBg: Color,
-    borderColor: Color,
-    textMain: Color,
-    textSub: Color,
-    onClick: () -> Unit
-) {
+private fun AnimeGridCard(anime: AnimeItem, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, onClick: () -> Unit) {
     AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.fillMaxWidth(), onClick)
 }
 
 @Composable
-private fun AnimePosterCard(
-    anime: AnimeItem,
-    cardBg: Color,
-    borderColor: Color,
-    textMain: Color,
-    textSub: Color,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
+private fun AnimePosterCard(anime: AnimeItem, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, modifier: Modifier, onClick: () -> Unit) {
     val ctx = LocalContext.current
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(cardBg)
-            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-            .clickable { onClick() }
-    ) {
+    Column(modifier = modifier.clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { onClick() }) {
         Box(modifier = Modifier.fillMaxWidth().height(195.dp)) {
-            AsyncImage(
-                model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(),
-                contentDescription = anime.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-            if (anime.score.isNotBlank()) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(anime.score, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(2.dp))
-                    Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFFC107), modifier = Modifier.size(12.dp))
-                }
-            }
+            AsyncImage(model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(), contentDescription = anime.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
         Column(modifier = Modifier.padding(8.dp)) {
             Text(anime.title, color = textMain, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(3.dp))
-            Text(
-                listOfNotNull(
-                    anime.episodesCount.takeIf { it.isNotBlank() }?.let { "Ep $it" },
-                    anime.year.takeIf { it.isNotBlank() }
-                ).joinToString("  ·  "),
-                color = textSub,
-                fontSize = 11.sp
-            )
+            if (anime.episodesCount.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(anime.episodesCount, color = textSub, fontSize = 11.sp)
+            }
         }
     }
 }
 
 @Composable
-private fun ProfileMenuRow(
-    icon: ImageVector,
-    title: String,
-    cardBg: Color,
-    borderColor: Color,
-    textColor: Color,
-    iconTint: Color,
-    onClick: () -> Unit
-) {
+private fun ProfileMenuRow(icon: ImageVector, title: String, cardBg: Color, borderColor: Color, textColor: Color, iconTint: Color, onClick: () -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(cardBg)
-            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { onClick() }.padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))

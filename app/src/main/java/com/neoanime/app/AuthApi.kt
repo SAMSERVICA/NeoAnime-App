@@ -7,7 +7,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-data class UserProfile(val email: String, val isVip: Boolean)
+data class UserProfile(val username: String, val email: String, val isVip: Boolean)
 data class HistoryItem(val url: String, val title: String, val poster: String, val episodeNum: String)
 data class UserLibrary(val favorites: List<AnimeItem>, val history: List<HistoryItem>)
 
@@ -48,24 +48,27 @@ object AuthApi {
         }
     }
 
-    suspend fun register(email: String, password: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("email", email.trim()).put("password", password)
+    private fun parseUser(u: JSONObject): UserProfile {
+        val em = u.getString("email")
+        val un = u.optString("username", "").ifBlank { em.substringBefore("@") }
+        return UserProfile(un, em, u.optBoolean("is_vip", false))
+    }
+
+    suspend fun register(username: String, email: String, password: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("username", username.trim()).put("email", email.trim()).put("password", password)
         val res = postJson("/api/auth/register", body)
-        val u = res.getJSONObject("user")
-        res.getString("token") to UserProfile(u.getString("email"), u.optBoolean("is_vip", false))
+        res.getString("token") to parseUser(res.getJSONObject("user"))
     }
 
     suspend fun login(email: String, password: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
         val body = JSONObject().put("email", email.trim()).put("password", password)
         val res = postJson("/api/auth/login", body)
-        val u = res.getJSONObject("user")
-        res.getString("token") to UserProfile(u.getString("email"), u.optBoolean("is_vip", false))
+        res.getString("token") to parseUser(res.getJSONObject("user"))
     }
 
     suspend fun me(token: String): UserProfile = withContext(Dispatchers.IO) {
         val res = getJson("/api/auth/me", token)
-        val u = res.getJSONObject("user")
-        UserProfile(u.getString("email"), u.optBoolean("is_vip", false))
+        parseUser(res.getJSONObject("user"))
     }
 
     suspend fun fetchLibrary(token: String): UserLibrary = withContext(Dispatchers.IO) {
