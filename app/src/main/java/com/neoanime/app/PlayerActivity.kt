@@ -3,6 +3,7 @@ package com.neoanime.app
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.Context
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -13,14 +14,11 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import okhttp3.Request
 import java.io.ByteArrayInputStream
-import java.net.URLEncoder
 
 class PlayerActivity : ComponentActivity() {
     private lateinit var webView: WebView
     @Volatile private var detectedVideoUrl: String? = null
-    @Volatile private var detectedSubUrl: String? = null
 
     private val adKeywords = listOf(
         "doubleclick", "googlesyndication", "popads", "popcash", "adsterra",
@@ -34,8 +32,8 @@ class PlayerActivity : ComponentActivity() {
 
         val embedUrl = intent.getStringExtra("embed_url") ?: return finish()
         val referer = intent.getStringExtra("referer") ?: embedUrl
-        val baseUrl = (intent.getStringExtra("base_url") ?: "").trimEnd('/')
-        val title = intent.getStringExtra("title") ?: "NeoAnime"
+        val title = intent.getStringExtra("title") ?: "KuroStream"
+        val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true)
 
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -43,7 +41,7 @@ class PlayerActivity : ComponentActivity() {
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         )
 
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         webView = WebView(this)
         root.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -52,19 +50,15 @@ class PlayerActivity : ComponentActivity() {
 
         val dlBtn = Button(this).apply {
             text = "⬇ دانلود"
-            alpha = 0.85f
+            setBackgroundColor(Color.parseColor("#CC00E5FF"))
+            setTextColor(Color.parseColor("#05070E"))
             visibility = View.GONE
             setOnClickListener {
                 val vid = detectedVideoUrl
-                val sub = detectedSubUrl
                 if (vid != null) {
-                    enqueueDownload(vid, "${title.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp4", referer)
+                    val safeName = title.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    enqueueDownload(vid, "$safeName.mp4", referer)
                     Toast.makeText(this@PlayerActivity, "دانلود ویدیو شروع شد", Toast.LENGTH_SHORT).show()
-                }
-                if (sub != null && baseUrl.isNotBlank()) {
-                    val faSubUrl = "$baseUrl/api/subtitle?url=${URLEncoder.encode(sub, "UTF-8")}"
-                    enqueueDownload(faSubUrl, "${title.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_FA.vtt", baseUrl)
-                    Toast.makeText(this@PlayerActivity, "دانلود زیرنویس فارسی شروع شد", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -106,21 +100,15 @@ class PlayerActivity : ComponentActivity() {
                     runOnUiThread { dlBtn.visibility = View.VISIBLE }
                 }
 
-                val isSub = (low.contains(".vtt") || low.contains(".srt")) && !low.startsWith(baseUrl.lowercase())
-                if (isSub && baseUrl.isNotBlank()) {
-                    detectedSubUrl = url
+                if (subtitlesEnabled && (low.contains(".vtt") || low.contains(".srt"))) {
                     runOnUiThread {
-                        dlBtn.visibility = View.VISIBLE
                         Toast.makeText(this@PlayerActivity, "در حال ترجمه زیرنویس به فارسی...", Toast.LENGTH_SHORT).show()
                     }
                     try {
-                        val proxyUrl = "$baseUrl/api/subtitle?url=${URLEncoder.encode(url, "UTF-8")}"
-                        val req = Request.Builder().url(proxyUrl).build()
-                        val resp = ApiClient.http.newCall(req).execute()
-                        if (resp.isSuccessful) {
-                            val vttBytes = resp.body?.bytes() ?: ByteArray(0)
+                        val faBytes = SubtitleTranslator.translateUrlSync(applicationContext, url, referer)
+                        if (faBytes != null) {
                             val headers = mapOf("Access-Control-Allow-Origin" to "*")
-                            return WebResourceResponse("text/vtt", "utf-8", 200, "OK", headers, ByteArrayInputStream(vttBytes))
+                            return WebResourceResponse("text/vtt", "utf-8", 200, "OK", headers, ByteArrayInputStream(faBytes))
                         }
                     } catch (_: Exception) {
                     }

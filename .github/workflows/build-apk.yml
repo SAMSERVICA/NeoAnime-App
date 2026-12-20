@@ -1,4 +1,4 @@
-name: Build NeoAnime APK
+name: Build KuroStream APK
 
 on:
   push:
@@ -29,5 +29,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: NeoAnime-APK
+          name: KuroStream-APK
           path: app/build/outputs/apk/debug/app-debug.apk

@@ -1,0 +1,82 @@
+package com.neoanime.app
+
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONObject
+import java.security.MessageDigest
+
+data class LiveConfig(
+    val sources: List<String>,
+    val subtitlesEnabled: Boolean,
+    val maintenanceMode: Boolean,
+    val maintenanceMessage: String,
+    val noticeEnabled: Boolean,
+    val noticeTitle: String,
+    val noticeText: String,
+    val forceUpdate: Boolean,
+    val latestVersion: Int,
+    val updateUrl: String
+)
+
+object RemoteConfig {
+    const val CURRENT_VERSION_CODE = 2
+
+    private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
+    private const val ENC_CRYPTO_KEY = "S3Vyb1N0cmVhbS1FbmMtOTk="
+
+    private fun decodeStr(b64: String): String =
+        String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+
+    private fun decryptPayload(payloadB64: String): String {
+        val xored = Base64.decode(payloadB64, Base64.URL_SAFE)
+        val keyBytes = decodeStr(ENC_CRYPTO_KEY).toByteArray(Charsets.UTF_8)
+        val shaKey = MessageDigest.getInstance("SHA-256").digest(keyBytes)
+        val plain = ByteArray(xored.size) { i ->
+            (xored[i].toInt() xor shaKey[i % shaKey.size].toInt()).toByte()
+        }
+        return String(plain, Charsets.UTF_8)
+    }
+
+    suspend fun fetch(): LiveConfig = withContext(Dispatchers.IO) {
+        val url = decodeStr(ENC_SYNC_URL)
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", AnimeScraper.UA)
+            .build()
+
+        val body = AnimeScraper.http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("Sync HTTP ${resp.code}")
+            resp.body?.string() ?: throw Exception("Empty response")
+        }
+
+        val wrapper = JSONObject(body)
+        val decryptedJson = decryptPayload(wrapper.getString("d"))
+        val obj = JSONObject(decryptedJson)
+
+        val sources = mutableListOf<String>()
+        val arr = obj.optJSONArray("sources")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).trim().trimEnd('/')
+                if (u.startsWith("http")) sources.add(u)
+            }
+        }
+
+        AnimeScraper.updateSources(sources)
+
+        LiveConfig(
+            sources = sources,
+            subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
+            maintenanceMode = obj.optBoolean("maintenance_mode", false),
+            maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),
+            noticeEnabled = obj.optBoolean("notice_enabled", false),
+            noticeTitle = obj.optString("notice_title", "اطلاعیه"),
+            noticeText = obj.optString("notice_text", ""),
+            forceUpdate = obj.optBoolean("force_update", false),
+            latestVersion = obj.optInt("latest_version", CURRENT_VERSION_CODE),
+            updateUrl = obj.optString("update_url", "")
+        )
+    }
+}

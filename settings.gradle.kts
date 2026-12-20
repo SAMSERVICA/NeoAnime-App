@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "NeoAnime"
+rootProject.name = "KuroStream"
 include(":app")
