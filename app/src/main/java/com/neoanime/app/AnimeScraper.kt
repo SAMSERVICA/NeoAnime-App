@@ -209,7 +209,6 @@ object AnimeScraper {
             return@withContext fetchHomeCatalog().airing
         }
 
-        // اگر فقط متن جستجو وارد شده بدون فیلتر خاص، در سایت‌ها جستجو کن
         if (qTrim.isNotBlank() && genreName.isBlank() && status.isBlank() && type.isBlank()) {
             val found = LinkedHashMap<String, AnimeItem>()
             for (base in liveSources) {
@@ -227,7 +226,6 @@ object AnimeScraper {
             return@withContext if (orderBy == "oldest") list.reversed() else list
         }
 
-        // ساخت کوئری دقیق قالب Animestream (gogoanimetv.at/anime/?status=...&type=...&order=...&genre[]=...)
         val statusVal = status.trim().lowercase()
         val typeVal = type.trim().lowercase()
         val genreVal = genreName.trim().lowercase()
@@ -249,7 +247,6 @@ object AnimeScraper {
 
         try {
             val cards = if (isOldest) {
-                // برای قدیمی‌ترین، صفحات انتهایی فهرست جدیدترین‌ها بررسی می‌شود
                 var picked: List<AnimeItem> = emptyList()
                 for (pg in listOf(12, 6, 3, 1)) {
                     try {
@@ -276,7 +273,6 @@ object AnimeScraper {
         } catch (_: Exception) {
         }
 
-        // پشتیبان اگر کاربر هم عنوان نوشته هم فیلتر انتخاب کرده و در صفحه اول فیلتر نبود
         if (qTrim.isNotBlank()) {
             try {
                 val cards = parseSiteCards(fetchText("$primaryBase/?s=$qEnc", "$primaryBase/"), primaryBase)

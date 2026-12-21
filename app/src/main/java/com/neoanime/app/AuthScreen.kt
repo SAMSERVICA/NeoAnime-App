@@ -256,45 +256,47 @@ fun GlassAuthScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(14.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        // مرا به خاطر بسپار و فراموشی رمز فقط در بخش ورود نمایش داده می‌شوند
+                        if (!isRegisterMode) {
+                            Spacer(Modifier.height(14.dp))
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.clickable { onRememberChange(!rememberMe) }
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(if (rememberMe) navy else Color.Transparent)
-                                        .border(1.5.dp, navy, RoundedCornerShape(2.dp)),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.clickable { onRememberChange(!rememberMe) }
                                 ) {
-                                    if (rememberMe) {
-                                        Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(if (rememberMe) navy else Color.Transparent)
+                                            .border(1.5.dp, navy, RoundedCornerShape(2.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (rememberMe) {
+                                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                        }
                                     }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "مرا به خاطر بسپار",
+                                        color = mutedLink,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
-                                Spacer(Modifier.width(8.dp))
+
                                 Text(
-                                    text = "مرا به خاطر بسپار",
+                                    text = "فراموشی رمز؟",
                                     color = mutedLink,
                                     fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium
+                                    fontStyle = FontStyle.Italic,
+                                    modifier = Modifier.clickable { onForgotClick() }
                                 )
                             }
-
-                            Text(
-                                text = "فراموشی رمز؟",
-                                color = mutedLink,
-                                fontSize = 11.5.sp,
-                                fontStyle = FontStyle.Italic,
-                                modifier = Modifier.clickable { onForgotClick() }
-                            )
                         }
 
                         if (!authMsg.isNullOrBlank()) {
@@ -398,7 +400,6 @@ fun GlassAuthScreen(
             }
         }
 
-        // دکمه بستن در بالاترین لایه تا همیشه لمس را دریافت کند
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)

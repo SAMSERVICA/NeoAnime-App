@@ -18,8 +18,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,7 +28,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -99,25 +96,26 @@ fun KuroStreamApp() {
     val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE) }
 
-    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", true)) }
-    val primary = Color(0xFFC81047)
-    val bgColor = if (darkMode) Color(0xFF0E1016) else Color(0xFFF7F8FA)
-    val cardBg = if (darkMode) Color(0xFF191C26) else Color(0xFFFFFFFF)
-    val inputBg = if (darkMode) Color(0xFF232735) else Color(0xFFF0F1F5)
-    val borderColor = if (darkMode) Color(0xFF2D3244) else Color(0xFFE5E7EB)
-    val textMain = if (darkMode) Color(0xFFF5F6FA) else Color(0xFF1A1D26)
-    val textSub = if (darkMode) Color(0xFF9CA3AF) else Color(0xFF6B7280)
+    var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
+    var accentHex by remember { mutableStateOf(prefs.getString("accent_hex", "#FF6B1A") ?: "#FF6B1A") }
+    var densityMode by remember { mutableStateOf(prefs.getString("density_mode", "cozy") ?: "cozy") }
+    var autoFaSub by remember { mutableStateOf(prefs.getBoolean("auto_fa_sub", true)) }
+    var useLlmSub by remember { mutableStateOf(prefs.getBoolean("use_llm_sub", true)) }
+
+    val palette = buildNeoPalette(darkMode, accentHex, densityMode)
 
     val colorScheme = if (darkMode) {
-        darkColorScheme(primary = primary, background = bgColor, surface = cardBg, onSurface = textMain, onBackground = textMain)
+        darkColorScheme(primary = palette.accent, background = palette.bg, surface = palette.paper, onSurface = palette.ink, onBackground = palette.ink)
     } else {
-        lightColorScheme(primary = primary, background = bgColor, surface = cardBg, onSurface = textMain, onBackground = textMain)
+        lightColorScheme(primary = palette.accent, background = palette.bg, surface = palette.paper, onSurface = palette.ink, onBackground = palette.ink)
     }
 
     MaterialTheme(colorScheme = colorScheme) {
+        // 0: Profile, 1: Search, 2: Home, 3: MyList, 4: Settings
         var activeTab by remember { mutableIntStateOf(2) }
         var advancedSearchMode by remember { mutableStateOf(false) }
         var myListTab by remember { mutableIntStateOf(0) }
+        var showMoreSheet by remember { mutableStateOf(false) }
 
         var authToken by remember { mutableStateOf(prefs.getString("auth_token", "") ?: "") }
         var userProfile by remember { mutableStateOf<UserProfile?>(null) }
@@ -154,9 +152,10 @@ fun KuroStreamApp() {
         var searchEmptyMsg by remember { mutableStateOf<String?>(null) }
         var selectedDetail by remember { mutableStateOf<AnimeDetail?>(null) }
 
-        BackHandler(enabled = showAuthScreen || selectedDetail != null || advancedSearchMode || activeTab != 2) {
+        BackHandler(enabled = showAuthScreen || showMoreSheet || selectedDetail != null || advancedSearchMode || activeTab != 2) {
             when {
                 showAuthScreen -> { showAuthScreen = false; pendingAnime = null }
+                showMoreSheet -> showMoreSheet = false
                 selectedDetail != null -> selectedDetail = null
                 advancedSearchMode -> advancedSearchMode = false
                 activeTab != 2 -> activeTab = 2
@@ -195,18 +194,24 @@ fun KuroStreamApp() {
             }
         }
 
+        fun openAuth(forceLogin: Boolean = false) {
+            authMsg = null
+            val c = CredentialVault.load(ctx)
+            rememberMe = c.first
+            if (c.first) {
+                emailInput = c.second
+                passInput = c.third
+                isRegisterMode = false
+            } else if (forceLogin) {
+                isRegisterMode = false
+            }
+            showAuthScreen = true
+        }
+
         fun openAnime(item: AnimeItem) {
             if (authToken.isBlank()) {
                 pendingAnime = item
-                authMsg = null
-                val c = CredentialVault.load(ctx)
-                rememberMe = c.first
-                if (c.first) {
-                    emailInput = c.second
-                    passInput = c.third
-                    isRegisterMode = false
-                }
-                showAuthScreen = true
+                openAuth()
                 return
             }
             scope.launch {
@@ -218,6 +223,20 @@ fun KuroStreamApp() {
                 } finally {
                     loading = false
                 }
+            }
+        }
+
+        fun quickResumeOrPlay() {
+            val last = history.firstOrNull()
+            if (last != null) {
+                openAnime(AnimeItem(last.url, last.title, last.poster))
+                return
+            }
+            val firstAiring = homeCatalog.airing.firstOrNull()
+            if (firstAiring != null) {
+                openAnime(firstAiring)
+            } else {
+                Toast.makeText(ctx, "ابتدا لیست انیمه‌ها بارگذاری شود", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -240,7 +259,10 @@ fun KuroStreamApp() {
                     } else {
                         AuthApi.login(em, passInput)
                     }
-                    CredentialVault.save(ctx, rememberMe, em, passInput)
+                    // ذخیره اطلاعات فقط از بخش ورود با تیک مرا به خاطر بسپار
+                    if (!isRegisterMode) {
+                        CredentialVault.save(ctx, rememberMe, em, passInput)
+                    }
                     prefs.edit().putString("auth_token", tok).apply()
                     authToken = tok
                     userProfile = prof
@@ -289,10 +311,14 @@ fun KuroStreamApp() {
             loadHome()
         }
 
-        Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            NeoDotBackground(palette = palette)
+
             if (liveConfig.maintenanceMode) {
                 Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(liveConfig.maintenanceMessage, color = textMain, textAlign = TextAlign.Center, fontSize = 16.sp)
+                    Box(modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(20.dp)) {
+                        Text(liveConfig.maintenanceMessage, color = palette.ink, textAlign = TextAlign.Center, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
                 return@Box
             }
@@ -300,13 +326,16 @@ fun KuroStreamApp() {
             if (showNotice && liveConfig.noticeText.isNotBlank()) {
                 AlertDialog(
                     onDismissRequest = { showNotice = false },
-                    containerColor = cardBg,
-                    title = { Text(liveConfig.noticeTitle, color = primary, fontWeight = FontWeight.Bold) },
-                    text = { Text(liveConfig.noticeText, color = textMain) },
+                    containerColor = palette.paper,
+                    title = { Text(liveConfig.noticeTitle, color = palette.ink, fontWeight = FontWeight.Black) },
+                    text = { Text(liveConfig.noticeText, color = palette.ink) },
                     confirmButton = {
-                        Button(onClick = { showNotice = false }, colors = ButtonDefaults.buttonColors(containerColor = primary)) {
-                            Text("باشه", color = Color.White)
-                        }
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                .clickable { showNotice = false }
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) { Text("باشه", color = Color(0xFF111111), fontWeight = FontWeight.Black) }
                     }
                 )
             }
@@ -314,288 +343,523 @@ fun KuroStreamApp() {
             val detail = selectedDetail
             if (detail != null) {
                 val isFav = favorites.any { it.url == detail.url }
-                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // هدر جزئیات به سبک Neo-Brutalism
                     Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.paper)
+                            .border(2.5.dp, palette.line)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { selectedDetail = null }) { Icon(Icons.Default.ArrowForward, contentDescription = null, tint = textMain) }
-                        Text(detail.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        IconButton(onClick = {
-                            val animeItem = AnimeItem(detail.url, detail.title, detail.poster, detail.score, "", detail.year)
-                            val updated = favorites.toMutableList()
-                            val added = if (updated.any { it.url == detail.url }) {
-                                updated.removeAll { it.url == detail.url }; false
-                            } else {
-                                updated.add(0, animeItem); true
-                            }
-                            favorites = updated
-                            saveLocalFavorites(ctx, updated)
-                            Toast.makeText(ctx, if (added) "به لیست من اضافه شد" else "از لیست من حذف شد", Toast.LENGTH_SHORT).show()
-                            if (authToken.isNotBlank()) {
-                                scope.launch { try { AuthApi.toggleFavorite(authToken, animeItem) } catch (_: Exception) {} }
-                            }
-                        }) {
-                            Icon(if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder, contentDescription = null, tint = primary)
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(palette.yellow, palette.line, palette.shadow, 3.dp, 2.dp)
+                                .clickable { selectedDetail = null }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowForward, contentDescription = null, tint = Color(0xFF111111), modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            detail.title,
+                            color = palette.ink,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(if (isFav) palette.pink else palette.paper, palette.line, palette.shadow, 3.dp, 2.dp)
+                                .clickable {
+                                    val animeItem = AnimeItem(detail.url, detail.title, detail.poster, detail.score, "", detail.year)
+                                    val updated = favorites.toMutableList()
+                                    val added = if (updated.any { it.url == detail.url }) {
+                                        updated.removeAll { it.url == detail.url }; false
+                                    } else {
+                                        updated.add(0, animeItem); true
+                                    }
+                                    favorites = updated
+                                    saveLocalFavorites(ctx, updated)
+                                    Toast.makeText(ctx, if (added) "به لیست من اضافه شد" else "از لیست من حذف شد", Toast.LENGTH_SHORT).show()
+                                    if (authToken.isNotBlank()) {
+                                        scope.launch { try { AuthApi.toggleFavorite(authToken, animeItem) } catch (_: Exception) {} }
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = null,
+                                tint = if (isFav) Color(0xFF111111) else palette.ink,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(12.dp)) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(ctx).data(detail.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
-                            contentDescription = detail.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.width(110.dp).height(160.dp).clip(RoundedCornerShape(12.dp))
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Text(detail.description, color = textSub, fontSize = 12.5.sp, maxLines = 7, overflow = TextOverflow.Ellipsis)
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Text("قسمت‌ها (${detail.episodes.size})", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(Modifier.height(8.dp))
-                    detail.episodes.forEach { ep ->
+
+                    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(palette.pad)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(cardBg)
-                                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-                                .clickable {
-                                    if (authToken.isBlank()) {
-                                        showAuthScreen = true
-                                        return@clickable
-                                    }
-                                    scope.launch {
-                                        AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
-                                        refreshCloudLibrary(authToken)
-                                    }
-                                    val intent = Intent(ctx, PlayerActivity::class.java).apply {
-                                        putExtra("ep_url", ep.url)
-                                        putExtra("title", "${detail.title} Ep ${ep.number}")
-                                        putExtra("subtitles_enabled", liveConfig.subtitlesEnabled)
-                                    }
-                                    ctx.startActivity(intent)
-                                }
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
+                                .padding(12.dp)
                         ) {
-                            Text("قسمت ${ep.number}", color = textMain, fontWeight = FontWeight.SemiBold)
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = primary)
+                            Box(modifier = Modifier.border(2.5.dp, palette.line)) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(ctx).data(detail.poster).addHeader("User-Agent", AnimeScraper.UA).build(),
+                                    contentDescription = detail.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.width(105.dp).height(150.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Box(
+                                    modifier = Modifier
+                                        .background(palette.yellow)
+                                        .border(2.dp, palette.line)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("${detail.episodes.size} قسمت", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 11.sp)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Text(detail.description, color = palette.muted, fontSize = 12.5.sp, lineHeight = 19.sp, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        NeoSectionHeader("قسمت‌ها (${detail.episodes.size})", palette.accent, Color(0xFF111111), palette)
+                        Spacer(Modifier.height(12.dp))
+
+                        detail.episodes.forEach { ep ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                                    .clickable {
+                                        if (authToken.isBlank()) {
+                                            openAuth()
+                                            return@clickable
+                                        }
+                                        scope.launch {
+                                            AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
+                                            refreshCloudLibrary(authToken)
+                                        }
+                                        val intent = Intent(ctx, PlayerActivity::class.java).apply {
+                                            putExtra("ep_url", ep.url)
+                                            putExtra("title", "${detail.title} Ep ${ep.number}")
+                                            putExtra("subtitles_enabled", liveConfig.subtitlesEnabled)
+                                        }
+                                        ctx.startActivity(intent)
+                                    }
+                                    .heightIn(min = palette.rowHeight)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .background(palette.yellow)
+                                            .border(2.dp, palette.line)
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("EP ${ep.number}", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 11.sp)
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("قسمت ${ep.number}", color = palette.ink, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .background(palette.cobalt)
+                                        .border(2.dp, palette.line)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("▶ پخش", color = Color.White, fontWeight = FontWeight.Black, fontSize = 11.5.sp)
+                                }
+                            }
                         }
                     }
                 }
             } else {
-                Column(modifier = Modifier.fillMaxSize().padding(bottom = 68.dp)) {
-                    when (activeTab) {
-                        2 -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().background(cardBg).padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                IconButton(onClick = { loadHome() }) { Icon(Icons.Default.Refresh, contentDescription = null, tint = textMain) }
-                                Text("KuroStream", color = primary, fontWeight = FontWeight.Black, fontSize = 19.sp)
-                                IconButton(onClick = { showNotice = true }) { Icon(Icons.Default.Notifications, contentDescription = null, tint = primary) }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // هدر بالای ثابت دقیقاً مطابق قالب Neo-Brutalism
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .background(palette.paper)
+                            .border(2.5.dp, palette.line),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // لوگوی زرد با باکس مشکی
+                        Row(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .background(palette.yellow)
+                                .clickable { activeTab = 2; advancedSearchMode = false }
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("KURO", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 16.sp)
+                            Spacer(Modifier.width(3.dp))
+                            Box(modifier = Modifier.background(Color(0xFF111111)).padding(horizontal = 4.dp, vertical = 1.dp)) {
+                                Text("▶", color = palette.yellow, fontWeight = FontWeight.Black, fontSize = 10.sp)
                             }
-                            when {
-                                homeLoading -> {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(color = primary)
+                        }
+                        Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
+
+                        Column(
+                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text("KuroStream", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                userProfile?.email?.substringBefore("@") ?: "پخش آنلاین انیمه",
+                                color = palette.muted,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // برچسب صورتی وضعیت
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(palette.pink, palette.line, palette.shadow, 2.dp, 2.dp)
+                                .clickable { activeTab = 0 }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                if (userProfile == null) "مهمان" else if (userProfile?.isVip == true) "VIP" else "عضو",
+                                color = Color(0xFF111111),
+                                fontWeight = FontWeight.Black,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+
+                        // دکمه آبی پخش سریع / بروزرسانی
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .neoSurface(palette.cobalt, palette.line, palette.shadow, 2.dp, 2.dp)
+                                .clickable { loadHome() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text("↻", color = Color.White, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                        }
+                    }
+
+                    // محتوای صفحه فعال
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (activeTab) {
+                            // خانه (Home)
+                            2 -> {
+                                when {
+                                    homeLoading -> {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(color = palette.accent)
+                                        }
                                     }
-                                }
-                                homeError != null -> {
-                                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text(homeError!!, color = textMain, textAlign = TextAlign.Center)
-                                            Spacer(Modifier.height(12.dp))
-                                            Button(onClick = { loadHome() }, colors = ButtonDefaults.buttonColors(containerColor = primary)) {
-                                                Text("تلاش مجدد", color = Color.White)
+                                    homeError != null -> {
+                                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(18.dp)
+                                            ) {
+                                                Text(homeError!!, color = palette.ink, textAlign = TextAlign.Center, fontWeight = FontWeight.Bold)
+                                                Spacer(Modifier.height(12.dp))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                                        .clickable { loadHome() }
+                                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                                ) { Text("تلاش مجدد", color = Color(0xFF111111), fontWeight = FontWeight.Black) }
                                             }
                                         }
                                     }
-                                }
-                                else -> {
-                                    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 10.dp)) {
-                                        AnimeCarouselSection("در حال پخش", homeCatalog.airing, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
-                                        Spacer(Modifier.height(18.dp))
-                                        AnimeCarouselSection("جدیدترین‌ها", homeCatalog.seasonal, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
-                                        Spacer(Modifier.height(18.dp))
-                                        AnimeCarouselSection("محبوب‌ترین انیمه‌ها", homeCatalog.popular, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
-                                    }
-                                }
-                            }
-                        }
-
-                        1 -> {
-                            if (advancedSearchMode) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().background(cardBg).padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    IconButton(onClick = { advancedSearchMode = false }) { Icon(Icons.Default.ArrowForward, contentDescription = null, tint = textMain) }
-                                    Text("جستجوی پیشرفته", color = textMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                    Spacer(Modifier.width(40.dp))
-                                }
-                                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)) {
-                                    CompactSearchBox(searchQuery, { searchQuery = it }, "عنوان انیمه ...", cardBg, borderColor, textMain, textSub) { executeSearch() }
-                                    Spacer(Modifier.height(14.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        FilterDropdownCard(
-                                            "ژانرها", selGenre.second, Icons.Default.GridView,
-                                            listOf(
-                                                "" to "همه ژانرها",
-                                                "action" to "اکشن",
-                                                "fantasy" to "فانتزی",
-                                                "adventure" to "ماجراجویی",
-                                                "sci-fi" to "علمی‌تخیلی",
-                                                "romance" to "عاشقانه",
-                                                "comedy" to "کمدی",
-                                                "drama" to "درام",
-                                                "shounen" to "شونن",
-                                                "mystery" to "معمایی"
-                                            ),
-                                            { selGenre = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
-                                        )
-                                        FilterDropdownCard(
-                                            "وضعیت", selStatus.second, Icons.Default.Visibility,
-                                            listOf(
-                                                "" to "همه وضعیت‌ها",
-                                                "ongoing" to "در حال پخش",
-                                                "completed" to "پایان‌یافته"
-                                            ),
-                                            { selStatus = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
-                                        )
-                                    }
-                                    Spacer(Modifier.height(10.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        FilterDropdownCard(
-                                            "نوع", selType.second, Icons.Default.Tv,
-                                            listOf(
-                                                "" to "همه نوع‌ها",
-                                                "tv" to "سریالی (TV)",
-                                                "movie" to "سینمایی (Movie)",
-                                                "ova" to "OVA",
-                                                "ona" to "ONA"
-                                            ),
-                                            { selType = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
-                                        )
-                                        FilterDropdownCard(
-                                            "مرتب‌سازی", selOrder.second, Icons.Default.SwapVert,
-                                            listOf(
-                                                "update" to "جدیدترین",
-                                                "latest" to "تازه‌اضافه‌شده",
-                                                "popular" to "محبوب‌ترین",
-                                                "oldest" to "قدیمی‌ترین",
-                                                "title" to "حروف الفبا (A-Z)"
-                                            ),
-                                            { selOrder = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
-                                        )
-                                    }
-                                    Spacer(Modifier.height(18.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                        Button(
-                                            onClick = { executeSearch() },
-                                            colors = ButtonDefaults.buttonColors(containerColor = primary),
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.weight(1.6f).height(48.dp)
-                                        ) { Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                searchQuery = ""
-                                                selGenre = "" to "همه ژانرها"
-                                                selStatus = "" to "همه وضعیت‌ها"
-                                                selType = "" to "همه نوع‌ها"
-                                                selOrder = "update" to "جدیدترین"
-                                            },
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.weight(1f).height(48.dp)
-                                        ) { Text("پاکسازی", color = textMain, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp) }
-                                    }
-                                }
-                            } else {
-                                Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                                    CompactSearchBox(searchQuery, { searchQuery = it }, "جستجو سریع (انیمه خود را بنویسید) ...", inputBg, borderColor, textMain, textSub) { executeSearch() }
-                                    Spacer(Modifier.height(14.dp))
-                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        Button(
-                                            onClick = { advancedSearchMode = true },
-                                            colors = ButtonDefaults.buttonColors(containerColor = primary),
-                                            shape = RoundedCornerShape(12.dp)
-                                        ) {
-                                            Icon(Icons.Default.FilterList, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(8.dp))
-                                            Text("رفتن به جستجوی پیشرفته", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                                        }
-                                    }
-                                    Spacer(Modifier.height(14.dp))
-                                    if (loading) {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = primary) }
-                                    } else if (searchEmptyMsg != null) {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(searchEmptyMsg!!, color = textSub) }
-                                    } else if (searchResults.isNotEmpty()) {
-                                        LazyVerticalGrid(
-                                            columns = GridCells.Fixed(2),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                                            modifier = Modifier.fillMaxSize()
-                                        ) {
-                                            items(searchResults) { anime ->
-                                                AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        3 -> {
-                            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                                Text("لیست من", color = textMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                                Spacer(Modifier.height(12.dp))
-                                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(0 to "انیمه", 1 to "تاریخچه انیمه").forEach { (idx, label) ->
-                                        val on = myListTab == idx
-                                        Box(
+                                    else -> {
+                                        Column(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(if (on) primary else cardBg)
-                                                .border(1.dp, if (on) primary else borderColor, RoundedCornerShape(10.dp))
-                                                .clickable { myListTab = idx }
-                                                .padding(horizontal = 18.dp, vertical = 9.dp)
-                                        ) { Text(label, color = if (on) Color.White else textMain, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+                                                .fillMaxSize()
+                                                .verticalScroll(rememberScrollState())
+                                                .padding(palette.pad)
+                                        ) {
+                                            NeoSectionHeader("خانه", palette.accent, Color(0xFF111111), palette)
+                                            Spacer(Modifier.height(14.dp))
+
+                                            // ۴ کاشی رنگی دسترسی سریع (دقیقاً مشابه grid2 قالب Neo-Brutalism)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                                NeoQuickTile(
+                                                    icon = "▶_",
+                                                    title = "ادامه تماشا",
+                                                    sub = history.firstOrNull()?.title?.take(16) ?: "شروع پخش سریع",
+                                                    bg = palette.cobalt,
+                                                    fg = Color.White,
+                                                    palette = palette,
+                                                    modifier = Modifier.weight(1f)
+                                                ) { quickResumeOrPlay() }
+                                                NeoQuickTile(
+                                                    icon = "⌕",
+                                                    title = "جستجو و فیلتر",
+                                                    sub = "ژانر · سال · وضعیت",
+                                                    bg = palette.accent,
+                                                    fg = Color(0xFF111111),
+                                                    palette = palette,
+                                                    modifier = Modifier.weight(1f)
+                                                ) { activeTab = 1; advancedSearchMode = true }
+                                            }
+                                            Spacer(Modifier.height(10.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                                NeoQuickTile(
+                                                    icon = "♥",
+                                                    title = "لیست من",
+                                                    sub = "${favorites.size} انیمه ذخیره",
+                                                    bg = palette.yellow,
+                                                    fg = Color(0xFF111111),
+                                                    palette = palette,
+                                                    modifier = Modifier.weight(1f)
+                                                ) { activeTab = 3 }
+                                                NeoQuickTile(
+                                                    icon = "⚙",
+                                                    title = "شخصی‌سازی",
+                                                    sub = "رنگ · حالت شب · زیرنویس",
+                                                    bg = palette.pink,
+                                                    fg = Color(0xFF111111),
+                                                    palette = palette,
+                                                    modifier = Modifier.weight(1f)
+                                                ) { activeTab = 4 }
+                                            }
+
+                                            Spacer(Modifier.height(16.dp))
+
+                                            // کارت آمار کاربر با نوار هاشورخورده (مشابه بخش Today قالب)
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
+                                                    .padding(palette.pad)
+                                            ) {
+                                                Text("وضعیت کتابخانه", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                                                Spacer(Modifier.height(10.dp))
+                                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                    NeoStatItem("${homeCatalog.airing.size}", "در حال پخش", palette)
+                                                    NeoStatItem("${favorites.size}", "علاقه‌مندی", palette)
+                                                    NeoStatItem("${history.size}", "تماشاشده", palette)
+                                                    NeoStatItem(if (autoFaSub) "ON" else "OFF", "زیرنویس FA", palette)
+                                                }
+                                                Spacer(Modifier.height(10.dp))
+                                                val goalProgress = ((history.size.coerceAtMost(10) + 2) / 12f)
+                                                NeoStripedBar(goalProgress, palette)
+                                            }
+
+                                            Spacer(Modifier.height(18.dp))
+                                            NeoCarouselSection("در حال پخش", palette.accent, Color(0xFF111111), homeCatalog.airing, palette) { openAnime(it) }
+                                            Spacer(Modifier.height(18.dp))
+                                            NeoCarouselSection("جدیدترین‌ها", palette.yellow, Color(0xFF111111), homeCatalog.seasonal, palette) { openAnime(it) }
+                                            Spacer(Modifier.height(18.dp))
+                                            NeoCarouselSection("محبوب‌ترین‌ها", palette.pink, Color(0xFF111111), homeCatalog.popular, palette) { openAnime(it) }
+                                            Spacer(Modifier.height(10.dp))
+                                        }
                                     }
                                 }
-                                Spacer(Modifier.height(12.dp))
-                                CompactSearchBox(myListFilterText, { myListFilterText = it }, "جستجو در لیست من ...", cardBg, borderColor, textMain, textSub) {}
-                                Spacer(Modifier.height(12.dp))
-                                if (myListTab == 0) {
-                                    val filtered = favorites.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
-                                    if (filtered.isEmpty()) {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("لیست علاقه‌مندی‌ها خالی است.", color = textSub) }
-                                    } else {
-                                        LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            items(filtered) { anime -> AnimeGridCard(anime, cardBg, borderColor, textMain, textSub) { openAnime(anime) } }
+                            }
+
+                            // جستجو و فیلتر (Search)
+                            1 -> {
+                                if (advancedSearchMode) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(palette.pad)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                            NeoSectionHeader("فیلتر پیشرفته", palette.pink, Color(0xFF111111), palette)
+                                            Box(
+                                                modifier = Modifier
+                                                    .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.dp)
+                                                    .clickable { advancedSearchMode = false }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            ) { Text("بازگشت", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 12.sp) }
+                                        }
+                                        Spacer(Modifier.height(14.dp))
+                                        NeoSearchBox(searchQuery, { searchQuery = it }, "عنوان انیمه ...", palette) { executeSearch() }
+                                        Spacer(Modifier.height(12.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            NeoDropdownCard(
+                                                "ژانرها", selGenre.second,
+                                                listOf(
+                                                    "" to "همه ژانرها", "action" to "اکشن", "fantasy" to "فانتزی",
+                                                    "adventure" to "ماجراجویی", "sci-fi" to "علمی‌تخیلی",
+                                                    "romance" to "عاشقانه", "comedy" to "کمدی", "drama" to "درام",
+                                                    "shounen" to "شونن", "mystery" to "معمایی"
+                                                ),
+                                                { selGenre = it }, palette, Modifier.weight(1f)
+                                            )
+                                            NeoDropdownCard(
+                                                "وضعیت", selStatus.second,
+                                                listOf("" to "همه وضعیت‌ها", "ongoing" to "در حال پخش", "completed" to "پایان‌یافته"),
+                                                { selStatus = it }, palette, Modifier.weight(1f)
+                                            )
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            NeoDropdownCard(
+                                                "نوع", selType.second,
+                                                listOf("" to "همه نوع‌ها", "tv" to "سریالی (TV)", "movie" to "سینمایی", "ova" to "OVA", "ona" to "ONA"),
+                                                { selType = it }, palette, Modifier.weight(1f)
+                                            )
+                                            NeoDropdownCard(
+                                                "مرتب‌سازی", selOrder.second,
+                                                listOf(
+                                                    "update" to "جدیدترین", "latest" to "تازه‌اضافه‌شده",
+                                                    "popular" to "محبوب‌ترین", "oldest" to "قدیمی‌ترین", "title" to "حروف الفبا"
+                                                ),
+                                                { selOrder = it }, palette, Modifier.weight(1f)
+                                            )
+                                        }
+                                        Spacer(Modifier.height(16.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1.5f)
+                                                    .neoSurface(palette.accent, palette.line, palette.shadow, 4.dp, 2.5.dp)
+                                                    .clickable { executeSearch() }
+                                                    .padding(vertical = 12.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) { Text("اعمال فیلتر", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 14.sp) }
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .neoSurface(palette.paper, palette.line, palette.shadow, 4.dp, 2.5.dp)
+                                                    .clickable {
+                                                        searchQuery = ""
+                                                        selGenre = "" to "همه ژانرها"
+                                                        selStatus = "" to "همه وضعیت‌ها"
+                                                        selType = "" to "همه نوع‌ها"
+                                                        selOrder = "update" to "جدیدترین"
+                                                    }
+                                                    .padding(vertical = 12.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) { Text("پاکسازی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.sp) }
                                         }
                                     }
                                 } else {
-                                    val filteredH = history.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
-                                    if (filteredH.isEmpty()) {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("تاریخچه تماشایی ثبت نشده است.", color = textSub) }
+                                    Column(modifier = Modifier.fillMaxSize().padding(palette.pad)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                            NeoSectionHeader("جستجو", palette.pink, Color(0xFF111111), palette)
+                                            Box(
+                                                modifier = Modifier
+                                                    .neoSurface(palette.yellow, palette.line, palette.shadow, 3.dp, 2.dp)
+                                                    .clickable { advancedSearchMode = true }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                            ) { Text("فیلتر پیشرفته ⚙", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 12.sp) }
+                                        }
+                                        Spacer(Modifier.height(12.dp))
+                                        NeoSearchBox(searchQuery, { searchQuery = it }, "نام انیمه را بنویسید...", palette) { executeSearch() }
+                                        Spacer(Modifier.height(14.dp))
+                                        if (loading) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = palette.accent) }
+                                        } else if (searchEmptyMsg != null) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Box(modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(16.dp)) {
+                                                    Text(searchEmptyMsg!!, color = palette.ink, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        } else if (searchResults.isNotEmpty()) {
+                                            LazyVerticalGrid(
+                                                columns = GridCells.Fixed(2),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                modifier = Modifier.fillMaxSize()
+                                            ) {
+                                                items(searchResults) { anime ->
+                                                    NeoAnimeCard(anime, palette, Modifier.fillMaxWidth()) { openAnime(anime) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // لیست من (My List)
+                            3 -> {
+                                Column(modifier = Modifier.fillMaxSize().padding(palette.pad)) {
+                                    NeoSectionHeader("لیست من", palette.green, Color(0xFF111111), palette)
+                                    Spacer(Modifier.height(12.dp))
+                                    // تب‌بندی مربعی مشابه .seg قالب
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                                    ) {
+                                        listOf(0 to "علاقه‌مندی‌ها (${favorites.size})", 1 to "تاریخچه (${history.size})").forEachIndexed { i, (idx, label) ->
+                                            val on = myListTab == idx
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .background(if (on) palette.accent else palette.paper)
+                                                    .clickable { myListTab = idx }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(label, color = if (on) Color(0xFF111111) else palette.ink, fontWeight = FontWeight.Black, fontSize = 12.5.sp)
+                                            }
+                                            if (i == 0) Box(modifier = Modifier.width(2.5.dp).height(40.dp).background(palette.line))
+                                        }
+                                    }
+                                    Spacer(Modifier.height(12.dp))
+                                    NeoSearchBox(myListFilterText, { myListFilterText = it }, "جستجو در لیست من...", palette) {}
+                                    Spacer(Modifier.height(12.dp))
+                                    if (myListTab == 0) {
+                                        val filtered = favorites.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
+                                        if (filtered.isEmpty()) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("لیست علاقه‌مندی‌ها خالی است.", color = palette.muted, fontWeight = FontWeight.Bold)
+                                            }
+                                        } else {
+                                            LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                items(filtered) { anime -> NeoAnimeCard(anime, palette, Modifier.fillMaxWidth()) { openAnime(anime) } }
+                                            }
+                                        }
                                     } else {
-                                        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                                            filteredH.forEach { h ->
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { openAnime(AnimeItem(h.url, h.title, h.poster)) }.padding(10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    AsyncImage(model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(), contentDescription = h.title, contentScale = ContentScale.Crop, modifier = Modifier.width(54.dp).height(72.dp).clip(RoundedCornerShape(10.dp)))
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Column {
-                                                        Text(h.title, color = textMain, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        Text("قسمت ${h.episodeNum}", color = primary, fontSize = 12.sp)
+                                        val filteredH = history.filter { myListFilterText.isBlank() || it.title.contains(myListFilterText, ignoreCase = true) }
+                                        if (filteredH.isEmpty()) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("تاریخچه تماشایی ثبت نشده است.", color = palette.muted, fontWeight = FontWeight.Bold)
+                                            }
+                                        } else {
+                                            Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                                                filteredH.forEach { h ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(bottom = 10.dp)
+                                                            .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                                                            .clickable { openAnime(AnimeItem(h.url, h.title, h.poster)) }
+                                                            .padding(8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Box(modifier = Modifier.border(2.dp, palette.line)) {
+                                                            AsyncImage(model = ImageRequest.Builder(ctx).data(h.poster).addHeader("User-Agent", AnimeScraper.UA).build(), contentDescription = h.title, contentScale = ContentScale.Crop, modifier = Modifier.width(50.dp).height(66.dp))
+                                                        }
+                                                        Spacer(Modifier.width(12.dp))
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(h.title, color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                            Spacer(Modifier.height(4.dp))
+                                                            Box(modifier = Modifier.background(palette.yellow).border(1.5.dp, palette.line).padding(horizontal = 6.dp, vertical = 1.dp)) {
+                                                                Text("قسمت ${h.episodeNum}", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 11.sp)
+                                                            }
+                                                        }
+                                                        Text("›", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 20.sp)
                                                     }
                                                 }
                                             }
@@ -603,60 +867,52 @@ fun KuroStreamApp() {
                                     }
                                 }
                             }
-                        }
 
-                        0 -> {
-                            Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)).background(primary).padding(top = 28.dp, bottom = 22.dp, start = 20.dp, end = 20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.size(78.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(44.dp))
-                                    }
-                                    Spacer(Modifier.height(10.dp))
-                                    Text(userProfile?.email?.substringBefore("@") ?: "کاربر مهمان", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp)
-                                    Text(userProfile?.email ?: "برای تماشا وارد حساب شوید", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-                                    Spacer(Modifier.height(16.dp))
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                                        if (liveConfig.vipEnabled) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(Icons.Default.Star, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
-                                                Spacer(Modifier.width(8.dp))
-                                                Column {
-                                                    Text("نوع اشتراک", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
-                                                    Text(if (userProfile?.isVip == true) "ویژه (VIP)" else "رایگان", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            // پروفایل (Profile)
+                            0 -> {
+                                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(palette.pad)) {
+                                    NeoSectionHeader("حساب کاربری", palette.cobalt, Color.White, palette)
+                                    Spacer(Modifier.height(14.dp))
+
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
+                                            .padding(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(68.dp)
+                                                .neoSurface(palette.yellow, palette.line, palette.shadow, 3.dp, 2.5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.Person, contentDescription = null, tint = Color(0xFF111111), modifier = Modifier.size(38.dp))
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                        Text(userProfile?.email?.substringBefore("@") ?: "کاربر مهمان", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
+                                        Text(userProfile?.email ?: "برای ذخیره لیست و تماشا وارد شوید", color = palette.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Spacer(Modifier.height(12.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Box(modifier = Modifier.background(if (userProfile != null) palette.green else palette.pink).border(2.dp, palette.line).padding(horizontal = 10.dp, vertical = 4.dp)) {
+                                                Text(if (userProfile != null) "حساب فعال ✓" else "وارد نشده", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 11.5.sp)
+                                            }
+                                            if (liveConfig.vipEnabled) {
+                                                Box(modifier = Modifier.background(palette.yellow).border(2.dp, palette.line).padding(horizontal = 10.dp, vertical = 4.dp)) {
+                                                    Text(if (userProfile?.isVip == true) "اشتراک VIP" else "کاربر عادی", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 11.5.sp)
                                                 }
                                             }
                                         }
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("وضعیت حساب", color = Color.White.copy(alpha = 0.8f), fontSize = 11.5.sp)
-                                            Text(if (userProfile != null) "فعال ✓" else "وارد نشده", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                        }
                                     }
-                                }
 
-                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Spacer(Modifier.height(14.dp))
                                     if (userProfile == null) {
-                                        ProfileMenuRow(Icons.Default.Person, "ورود یا ثبت‌نام", cardBg, borderColor, textMain, textSub) {
-                                            authMsg = null
-                                            val c = CredentialVault.load(ctx)
-                                            rememberMe = c.first
-                                            if (c.first) {
-                                                emailInput = c.second
-                                                passInput = c.third
-                                                isRegisterMode = false
-                                            }
-                                            showAuthScreen = true
-                                        }
+                                        NeoActionRow("ورود یا ثبت‌نام", "AUTH", palette.accent, Color(0xFF111111), palette) { openAuth() }
                                     } else {
-                                        if (liveConfig.vipEnabled) {
-                                            ProfileMenuRow(Icons.Default.ShoppingCart, "خرید یا تمدید اشتراک VIP", cardBg, borderColor, textMain, textSub) {
-                                                Toast.makeText(ctx, "بخش اشتراک به‌زودی فعال می‌شود", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                        ProfileMenuRow(Icons.Default.Favorite, "لیست‌های من (${favorites.size})", cardBg, borderColor, textMain, textSub) { activeTab = 3 }
-                                        ProfileMenuRow(Icons.Default.ExitToApp, "خروج از حساب کاربری", cardBg, borderColor, primary, primary) {
+                                        NeoActionRow("لیست علاقه‌مندی‌ها (${favorites.size})", "FAV", palette.yellow, Color(0xFF111111), palette) { activeTab = 3; myListTab = 0 }
+                                        NeoActionRow("تاریخچه تماشا (${history.size})", "HIST", palette.pink, Color(0xFF111111), palette) { activeTab = 3; myListTab = 1 }
+                                        NeoActionRow("تنظیمات ظاهر و زیرنویس", "SET", palette.green, Color(0xFF111111), palette) { activeTab = 4 }
+                                        NeoActionRow("خروج از حساب کاربری", "OUT", palette.red, Color.White, palette) {
                                             prefs.edit().remove("auth_token").apply()
                                             authToken = ""
                                             userProfile = null
@@ -670,55 +926,189 @@ fun KuroStreamApp() {
                                     }
                                 }
                             }
-                        }
 
-                        4 -> {
-                            Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text("تنظیمات", color = textMain, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(16.dp)).padding(16.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column {
-                                        Text("حالت شب (Dark Mode)", color = textMain, fontWeight = FontWeight.Bold)
-                                        Text("تغییر رنگ پس‌زمینه اپلیکیشن", color = textSub, fontSize = 12.sp)
+                            // تنظیمات کامل مطابق قالب Neo-Brutalism (Settings)
+                            4 -> {
+                                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(palette.pad)) {
+                                    NeoSectionHeader("تنظیمات", palette.yellow, Color(0xFF111111), palette)
+                                    Spacer(Modifier.height(14.dp))
+
+                                    // کارت ظاهر
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
+                                            .padding(palette.pad)
+                                    ) {
+                                        Text("ظاهر اپلیکیشن", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp)
+                                        Spacer(Modifier.height(12.dp))
+
+                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("حالت شب (Dark Mode)", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                                Text("پس‌زمینه تیره با همان کادرهای شارپ", color = palette.muted, fontSize = 11.5.sp)
+                                            }
+                                            NeoSwitch(checked = darkMode, onCheckedChange = {
+                                                darkMode = it
+                                                prefs.edit().putBoolean("dark_mode", it).apply()
+                                            }, palette = palette)
+                                        }
+
+                                        Box(modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth().height(2.5.dp).background(palette.line))
+
+                                        Text("رنگ اصلی (Accent)", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                        Text("تیترها، دکمه‌ها و تب فعال", color = palette.muted, fontSize = 11.5.sp)
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            listOf("#FF6B1A", "#FFD02E", "#FF8FBE", "#35C759", "#4DC9FF").forEach { hex ->
+                                                val swCol = Color(android.graphics.Color.parseColor(hex))
+                                                val selected = accentHex.equals(hex, ignoreCase = true)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(44.dp)
+                                                        .neoSurface(swCol, palette.line, palette.shadow, 3.dp, if (selected) 3.5.dp else 2.5.dp)
+                                                        .clickable {
+                                                            accentHex = hex
+                                                            prefs.edit().putString("accent_hex", hex).apply()
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (selected) {
+                                                        Text("✓", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 16.sp)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Box(modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth().height(2.5.dp).background(palette.line))
+
+                                        Text("تراکم چیدمان (Density)", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                        Spacer(Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                                        ) {
+                                            listOf("compact" to "فشرده", "cozy" to "متعادل", "roomy" to "باز").forEachIndexed { idx, (key, label) ->
+                                                val on = densityMode == key
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .background(if (on) palette.accent else palette.paper)
+                                                        .clickable {
+                                                            densityMode = key
+                                                            prefs.edit().putString("density_mode", key).apply()
+                                                        }
+                                                        .padding(vertical = 10.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(label, color = if (on) Color(0xFF111111) else palette.ink, fontWeight = FontWeight.Black, fontSize = 12.5.sp)
+                                                }
+                                                if (idx < 2) Box(modifier = Modifier.width(2.5.dp).height(40.dp).background(palette.line))
+                                            }
+                                        }
                                     }
-                                    Switch(checked = darkMode, onCheckedChange = { darkMode = it; prefs.edit().putBoolean("dark_mode", it).apply() })
+
+                                    Spacer(Modifier.height(14.dp))
+
+                                    // کارت تنظیمات پلیر و زیرنویس
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
+                                            .padding(palette.pad)
+                                    ) {
+                                        Text("پخش‌کننده و زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp)
+                                        Spacer(Modifier.height(12.dp))
+                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("ترجمه زنده زیرنویس انگلیسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                                Text("خواندن خودکار متن ویدیو و نمایش فارسی", color = palette.muted, fontSize = 11.5.sp)
+                                            }
+                                            NeoSwitch(checked = autoFaSub, onCheckedChange = {
+                                                autoFaSub = it
+                                                prefs.edit().putBoolean("auto_fa_sub", it).apply()
+                                            }, palette = palette)
+                                        }
+                                        Box(modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth().height(2.5.dp).background(palette.line))
+                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("موتور هوش مصنوعی محاوره‌ای (رایگان)", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                                Text("ترجمه گفتاری طبیعی با پشتیبان خودکار", color = palette.muted, fontSize = 11.5.sp)
+                                            }
+                                            NeoSwitch(checked = useLlmSub, onCheckedChange = {
+                                                useLlmSub = it
+                                                prefs.edit().putBoolean("use_llm_sub", it).apply()
+                                            }, palette = palette)
+                                        }
+                                    }
+                                    Spacer(Modifier.height(14.dp))
                                 }
                             }
                         }
                     }
-                }
 
-                Row(
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(cardBg).border(1.dp, borderColor).padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceAround,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    listOf(
-                        Triple(0, "پروفایل", Icons.Default.Person),
-                        Triple(1, "جستجو", Icons.Default.Search),
-                        Triple(2, "خانه", Icons.Default.Home),
-                        Triple(3, "لیست من", Icons.Default.FavoriteBorder),
-                        Triple(4, "تنظیمات", Icons.Default.Settings)
-                    ).forEach { (idx, label, icon) ->
-                        val on = activeTab == idx
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable { activeTab = idx; if (idx != 1) advancedSearchMode = false }.padding(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Icon(icon, contentDescription = label, tint = if (on) primary else textSub, modifier = Modifier.size(22.dp))
-                            Spacer(Modifier.height(2.dp))
-                            Text(label, color = if (on) primary else textSub, fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
-                        }
+                    // نوار پایین ثابت (دقیقاً مطابق nav قالب Neo-Brutalism)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(60.dp)
+                            .background(palette.paper)
+                            .border(2.5.dp, palette.line),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NeoNavButton("خانه", "⌂", activeTab == 2, false, palette, Modifier.weight(1f)) { activeTab = 2; advancedSearchMode = false }
+                        Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
+                        NeoNavButton("جستجو", "⌕", activeTab == 1, false, palette, Modifier.weight(1f)) { activeTab = 1 }
+                        Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
+                        NeoNavButton("لیست من", "♥", activeTab == 3, false, palette, Modifier.weight(1f)) { activeTab = 3 }
+                        Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
+                        NeoNavButton("ادامه", "▶", false, true, palette, Modifier.weight(1f)) { quickResumeOrPlay() }
+                        Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
+                        NeoNavButton("بیشتر", "•••", showMoreSheet || activeTab == 0 || activeTab == 4, false, palette, Modifier.weight(1f)) { showMoreSheet = true }
                     }
                 }
             }
 
             if (loading && activeTab != 1 && !showAuthScreen) {
-                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = primary)
+                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
+                    Box(modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(18.dp)) {
+                        CircularProgressIndicator(color = palette.accent)
+                    }
+                }
+            }
+
+            // شیت «بیشتر» دقیقاً مطابق .sheet قالب Neo-Brutalism
+            if (showMoreSheet) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x99111111))
+                        .clickable { showMoreSheet = false },
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.bg)
+                            .border(3.dp, palette.line)
+                            .clickable(enabled = false) {}
+                            .padding(16.dp)
+                    ) {
+                        Text("همه بخش‌ها", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            NeoSheetTile("⌂", "خانه", palette, Modifier.weight(1f)) { activeTab = 2; showMoreSheet = false }
+                            NeoSheetTile("⌕", "فیلتر", palette, Modifier.weight(1f)) { activeTab = 1; advancedSearchMode = true; showMoreSheet = false }
+                            NeoSheetTile("♥", "علاقه‌مندی", palette, Modifier.weight(1f)) { activeTab = 3; myListTab = 0; showMoreSheet = false }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            NeoSheetTile("⏱", "تاریخچه", palette, Modifier.weight(1f)) { activeTab = 3; myListTab = 1; showMoreSheet = false }
+                            NeoSheetTile("👤", "پروفایل", palette, Modifier.weight(1f)) { activeTab = 0; showMoreSheet = false }
+                            NeoSheetTile("⚙", "تنظیمات", palette, Modifier.weight(1f)) { activeTab = 4; showMoreSheet = false }
+                        }
+                    }
                 }
             }
 
@@ -751,93 +1141,231 @@ fun KuroStreamApp() {
 }
 
 @Composable
-private fun CompactSearchBox(value: String, onValueChange: (String) -> Unit, placeholder: String, inputBg: Color, borderColor: Color, textMain: Color, textSub: Color, onSearch: () -> Unit) {
+private fun NeoNavButton(
+    label: String,
+    icon: String,
+    active: Boolean,
+    isRun: Boolean,
+    palette: NeoPalette,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        isRun -> palette.cobalt
+        active -> palette.accent
+        else -> palette.paper
+    }
+    val fg = when {
+        isRun -> Color.White
+        active -> Color(0xFF111111)
+        else -> palette.ink
+    }
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(bg)
+            .clickable { onClick() }
+    ) {
+        if (active) {
+            Box(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(4.dp).background(Color(0xFF111111)))
+        }
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(icon, color = fg, fontWeight = FontWeight.Black, fontSize = 16.sp)
+            Text(label, color = fg, fontWeight = FontWeight.Black, fontSize = 10.5.sp)
+        }
+    }
+}
+
+@Composable
+private fun NeoSheetTile(icon: String, label: String, palette: NeoPalette, modifier: Modifier, onClick: () -> Unit) {
+    Column(
+        modifier = modifier
+            .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+            .clickable { onClick() }
+            .padding(vertical = 14.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(icon, color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(label, color = palette.ink, fontWeight = FontWeight.Black, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun NeoQuickTile(
+    icon: String,
+    title: String,
+    sub: String,
+    bg: Color,
+    fg: Color,
+    palette: NeoPalette,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .heightIn(min = 90.dp)
+            .neoSurface(bg, palette.line, palette.shadow, 4.dp, 2.5.dp)
+            .clickable { onClick() }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(icon, color = fg, fontWeight = FontWeight.Black, fontSize = 20.sp)
+        Column {
+            Text(title, color = fg, fontWeight = FontWeight.Black, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(sub, color = fg.copy(alpha = 0.85f), fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun NeoStatItem(value: String, label: String, palette: NeoPalette) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, color = palette.ink, fontWeight = FontWeight.Black, fontSize = 22.sp)
+        Text(label, color = palette.muted, fontWeight = FontWeight.Black, fontSize = 10.5.sp)
+    }
+}
+
+@Composable
+private fun NeoActionRow(title: String, badge: String, badgeBg: Color, badgeFg: Color, palette: NeoPalette, onClick: () -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(12.dp)).background(inputBg).border(1.dp, borderColor, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+            .clickable { onClick() }
+            .heightIn(min = palette.rowHeight)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(Icons.Default.Search, contentDescription = null, tint = textSub, modifier = Modifier.size(20.dp).clickable { onSearch() })
+        Box(modifier = Modifier.background(badgeBg).border(2.dp, palette.line).padding(horizontal = 8.dp, vertical = 2.dp)) {
+            Text(badge, color = badgeFg, fontWeight = FontWeight.Black, fontSize = 11.sp)
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(title, color = palette.ink, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Text("›", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 20.sp)
+    }
+}
+
+@Composable
+private fun NeoSearchBox(value: String, onValueChange: (String) -> Unit, placeholder: String, palette: NeoPalette, onSearch: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.Search, contentDescription = null, tint = palette.ink, modifier = Modifier.size(20.dp).clickable { onSearch() })
         Spacer(Modifier.width(8.dp))
         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (value.isEmpty()) Text(placeholder, color = textSub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (value.isEmpty()) Text(placeholder, color = palette.muted, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicTextField(
                 value = value, onValueChange = onValueChange, singleLine = true,
-                textStyle = TextStyle(color = textMain, fontSize = 13.5.sp),
-                cursorBrush = SolidColor(Color(0xFFC81047)),
+                textStyle = TextStyle(color = palette.ink, fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
+                cursorBrush = SolidColor(palette.accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
                 modifier = Modifier.fillMaxWidth()
             )
         }
-        if (value.isNotEmpty()) Icon(Icons.Default.Close, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp).clickable { onValueChange("") })
+        if (value.isNotEmpty()) Icon(Icons.Default.Close, contentDescription = null, tint = palette.ink, modifier = Modifier.size(18.dp).clickable { onValueChange("") })
     }
 }
 
 @Composable
-private fun FilterDropdownCard(label: String, selectedText: String, icon: ImageVector, options: List<Pair<String, String>>, onSelect: (Pair<String, String>) -> Unit, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, modifier: Modifier = Modifier) {
+private fun NeoDropdownCard(
+    label: String,
+    selectedText: String,
+    options: List<Pair<String, String>>,
+    onSelect: (Pair<String, String>) -> Unit,
+    palette: NeoPalette,
+    modifier: Modifier = Modifier
+) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier = modifier) {
         Row(
-            modifier = Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(12.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(12.dp)).clickable { expanded = true }.padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                .clickable { expanded = true }
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                Icon(icon, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (selectedText.startsWith("همه")) label else selectedText, color = textMain, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = textSub, modifier = Modifier.size(18.dp))
+            Text(
+                if (selectedText.startsWith("همه")) label else selectedText,
+                color = palette.ink,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = palette.ink, modifier = Modifier.size(18.dp))
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { opt -> DropdownMenuItem(text = { Text(opt.second) }, onClick = { onSelect(opt); expanded = false }) }
+            options.forEach { opt -> DropdownMenuItem(text = { Text(opt.second, fontWeight = FontWeight.Bold) }, onClick = { onSelect(opt); expanded = false }) }
         }
     }
 }
 
 @Composable
-private fun AnimeCarouselSection(title: String, list: List<AnimeItem>, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, primary: Color, onClick: (AnimeItem) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = textMain, fontWeight = FontWeight.Black, fontSize = 16.sp)
-        Icon(Icons.Default.ArrowBack, contentDescription = null, tint = primary, modifier = Modifier.size(20.dp))
+private fun NeoCarouselSection(
+    title: String,
+    tagBg: Color,
+    tagFg: Color,
+    list: List<AnimeItem>,
+    palette: NeoPalette,
+    onClick: (AnimeItem) -> Unit
+) {
+    Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Box(modifier = Modifier.neoSurface(tagBg, palette.line, palette.shadow, 3.dp, 2.5.dp).padding(horizontal = 10.dp, vertical = 4.dp)) {
+            Text(title, color = tagFg, fontWeight = FontWeight.Black, fontSize = 14.sp)
+        }
+        Text("←", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
     }
-    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        items(list) { anime -> AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.width(142.dp)) { onClick(anime) } }
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(list) { anime -> NeoAnimeCard(anime, palette, Modifier.width(140.dp)) { onClick(anime) } }
     }
 }
 
 @Composable
-private fun AnimeGridCard(anime: AnimeItem, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, onClick: () -> Unit) {
-    AnimePosterCard(anime, cardBg, borderColor, textMain, textSub, Modifier.fillMaxWidth(), onClick)
-}
-
-@Composable
-private fun AnimePosterCard(anime: AnimeItem, cardBg: Color, borderColor: Color, textMain: Color, textSub: Color, modifier: Modifier, onClick: () -> Unit) {
+private fun NeoAnimeCard(anime: AnimeItem, palette: NeoPalette, modifier: Modifier, onClick: () -> Unit) {
     val ctx = LocalContext.current
-    Column(modifier = modifier.clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { onClick() }) {
-        Box(modifier = Modifier.fillMaxWidth().height(195.dp)) {
-            AsyncImage(model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(), contentDescription = anime.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        }
-        Column(modifier = Modifier.padding(8.dp)) {
-            Text(anime.title, color = textMain, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Column(
+        modifier = modifier
+            .neoSurface(palette.paper, palette.line, palette.shadow, 4.dp, 2.5.dp)
+            .clickable { onClick() }
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().height(186.dp)) {
+            AsyncImage(
+                model = ImageRequest.Builder(ctx).data(anime.poster).addHeader("User-Agent", AnimeScraper.UA).crossfade(true).build(),
+                contentDescription = anime.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
             if (anime.episodesCount.isNotBlank()) {
-                Spacer(Modifier.height(3.dp))
-                Text(anime.episodesCount, color = textSub, fontSize = 11.sp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .background(palette.yellow)
+                        .border(2.dp, Color(0xFF111111))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(anime.episodesCount, color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 10.sp)
+                }
             }
         }
-    }
-}
-
-@Composable
-private fun ProfileMenuRow(icon: ImageVector, title: String, cardBg: Color, borderColor: Color, textColor: Color, iconTint: Color, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(cardBg).border(1.dp, borderColor, RoundedCornerShape(14.dp)).clickable { onClick() }.padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(12.dp))
-            Text(title, color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Box(modifier = Modifier.fillMaxWidth().height(2.5.dp).background(palette.line))
+        Column(modifier = Modifier.padding(8.dp)) {
+            Text(anime.title, color = palette.ink, fontWeight = FontWeight.Black, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = iconTint)
     }
 }
