@@ -24,7 +24,7 @@ data class LiveConfig(
 )
 
 object RemoteConfig {
-    const val CURRENT_VERSION_CODE = 2
+    const val CURRENT_VERSION_CODE = 16
 
     private const val ENC_BASE_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNA=="
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
@@ -32,7 +32,15 @@ object RemoteConfig {
 
     private val defaultSources = listOf(
         "https://gogoanimetv.at",
-        "https://gogoanime.by"
+        "https://9anime.net.za"
+    )
+
+    private val blockedDeadDomains = setOf(
+        "aniwaves.org",
+        "9animespot.com",
+        "gogoanime.forum",
+        "gogoanime4.org",
+        "hidive.com"
     )
 
     private val fastHttp = OkHttpClient.Builder()
@@ -87,7 +95,9 @@ object RemoteConfig {
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val u = arr.optString(i).trim().trimEnd('/')
-                    if (u.startsWith("http")) sources.add(u)
+                    if (u.startsWith("http") && blockedDeadDomains.none { u.contains(it, ignoreCase = true) }) {
+                        sources.add(u)
+                    }
                 }
             }
             val merged = (defaultSources + sources).distinct()

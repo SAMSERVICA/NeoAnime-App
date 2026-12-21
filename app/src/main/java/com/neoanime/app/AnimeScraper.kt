@@ -1,5 +1,6 @@
 package com.neoanime.app
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -49,7 +50,7 @@ object AnimeScraper {
     @Volatile
     private var liveSources: List<String> = listOf(
         "https://gogoanimetv.at",
-        "https://gogoanime.by"
+        "https://9anime.net.za"
     )
 
     fun updateSources(newSources: List<String>) {
@@ -66,7 +67,6 @@ object AnimeScraper {
         }
     }
 
-    // بررسی سریع لینک /stream/ با درخواست 2 بایتی تا آدرس نهایی فایل MP4 بدون دانلود کل ویدیو استخراج شود
     private fun resolveDirectVideoUrl(candidateUrl: String, referer: String): String? {
         return try {
             val req = Request.Builder()
@@ -122,24 +122,33 @@ object AnimeScraper {
 
     private fun parseSiteCards(html: String, baseUrl: String): List<AnimeItem> {
         val doc = Jsoup.parse(html, baseUrl)
-        val root = doc.selectFirst(".listupd, .postbody .listupd, main, #content") ?: doc
+        val root = doc.selectFirst(".listupd, .postbody .listupd, .film_list-wrap, main, #content") ?: doc
         val cards = root.select("article.bs, .bsx, .flw-item")
         val seen = HashSet<String>()
         val result = ArrayList<AnimeItem>()
+        val skipParts = listOf(
+            "/genre", "/filter", "/page/", "/az-list", "/schedule", "/bookmark",
+            "/random", "/wp-content/", "/wp-includes/", "/wp-json/", "/themes/",
+            "/assets/", ".woff", ".css", ".js"
+        )
         for (card in cards) {
             val img = card.selectFirst("img") ?: continue
-            val a = card.selectFirst("a[href]") ?: continue
+            val a = card.selectFirst("a[href*=/anime/], a[href*=-episode-], a[href]") ?: continue
             val rawHref = a.absUrl("href").trim()
             if (!rawHref.startsWith("http")) continue
-            if (listOf("/genre", "/filter", "/page/", "/az-list", "/schedule", "/bookmark", "/random").any { rawHref.lowercase().contains(it) }) continue
+            val lowHref = rawHref.lowercase()
+            if (skipParts.any { lowHref.contains(it) }) continue
 
             val seriesHref = toSeriesUrl(rawHref)
             if (seen.contains(seriesHref)) continue
 
             val rawTitle = listOf(
+                card.selectFirst(".film-name a")?.text(),
+                card.selectFirst(".film-name")?.text(),
                 card.selectFirst("h2")?.text(),
                 card.selectFirst("h3")?.text(),
                 card.selectFirst(".tt")?.ownText(),
+                card.selectFirst("a.dynamic-name")?.text(),
                 a.attr("title"),
                 img.attr("alt")
             ).firstOrNull { !it.isNullOrBlank() && it.trim().length >= 2 } ?: continue
@@ -149,7 +158,7 @@ object AnimeScraper {
 
             val poster = listOf(img.absUrl("data-src"), img.absUrl("data-lazy-src"), img.absUrl("src"))
                 .firstOrNull { it.startsWith("http") && !it.startsWith("data:") } ?: continue
-            val epBadge = card.selectFirst(".epx, .ep")?.text()?.trim() ?: ""
+            val epBadge = card.selectFirst(".epx, .ep, .tick-eps, .tick-sub")?.text()?.trim() ?: ""
             seen.add(seriesHref)
             result.add(AnimeItem(url = seriesHref, title = title, poster = poster, episodesCount = epBadge))
         }
@@ -159,7 +168,9 @@ object AnimeScraper {
     suspend fun fetchHomeCatalog(): HomeCatalog = withContext(Dispatchers.IO) {
         for (base in liveSources) {
             try {
-                val ongoing = parseSiteCards(fetchText("$base/anime/?status=ongoing&order=update", "$base/"), base)
+                val ongoing = try {
+                    parseSiteCards(fetchText("$base/anime/?status=ongoing&order=update", "$base/"), base)
+                } catch (_: Exception) { emptyList() }
                 val updated = try {
                     parseSiteCards(fetchText("$base/anime/?order=update", "$base/"), base)
                 } catch (_: Exception) { ongoing }
@@ -167,11 +178,13 @@ object AnimeScraper {
                     parseSiteCards(fetchText("$base/anime/?order=popular", "$base/"), base)
                 } catch (_: Exception) { ongoing.reversed() }
 
-                val baseList = ongoing.ifEmpty { updated }.ifEmpty { parseSiteCards(fetchText("$base/", "$base/"), base) }
+                val baseList = ongoing
+                    .ifEmpty { updated }
+                    .ifEmpty { parseSiteCards(fetchText("$base/", "$base/"), base) }
                 if (baseList.isNotEmpty()) {
                     return@withContext HomeCatalog(
                         airing = baseList.take(15),
-                        seasonal = updated.ifEmpty { baseList }.take(15),
+                        seasonal = updated.ifEmpty { baseList.drop(5).ifEmpty { baseList } }.take(15),
                         popular = popular.ifEmpty { baseList.reversed() }.take(15)
                     )
                 }
@@ -202,16 +215,24 @@ object AnimeScraper {
         if (params.isNotEmpty()) paths.add("/anime/?${params.joinToString("&")}")
         if (paths.isEmpty()) return@withContext fetchHomeCatalog().airing
 
+        val combined = LinkedHashMap<String, AnimeItem>()
         for (base in liveSources) {
             for (pat in paths) {
                 try {
                     val cards = parseSiteCards(fetchText("$base$pat", "$base/"), base)
-                    if (cards.isNotEmpty()) return@withContext cards
+                    if (cards.isNotEmpty()) {
+                        cards.forEach { c ->
+                            val k = c.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                            if (!combined.containsKey(k)) combined[k] = c
+                        }
+                        if (combined.size >= 8) return@withContext combined.values.toList()
+                        break
+                    }
                 } catch (_: Exception) {
                 }
             }
         }
-        emptyList()
+        combined.values.toList()
     }
 
     private fun extractEpisodesFromSeriesDoc(doc: org.jsoup.nodes.Document, seriesUrl: String): List<EpisodeItem> {
@@ -236,11 +257,11 @@ object AnimeScraper {
         }
 
         if (byNumber.isEmpty()) {
-            for (a in cleanDoc.select(".eplister ul li a, .episodelist ul li a")) {
+            for (a in cleanDoc.select(".eplister ul li a, .episodelist ul li a, .ss-list a, .ep-item")) {
                 val epUrl = a.absUrl("href").trim()
                 if (!epUrl.startsWith("http")) continue
                 val m = Regex("-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(epUrl)
-                    ?: Regex("\\d+(?:\\.\\d+)?").find(a.selectFirst(".epl-num")?.text() ?: a.text())
+                    ?: Regex("\\d+(?:\\.\\d+)?").find(a.attr("data-number").ifBlank { a.selectFirst(".epl-num")?.text() ?: a.text() })
                     ?: continue
                 val numVal = m.groupValues.last().toFloatOrNull() ?: continue
                 if (numVal <= 0f || numVal > 2000f) continue
@@ -265,11 +286,11 @@ object AnimeScraper {
                 val html = fetchText(seriesUrl, seriesUrl)
                 val doc = Jsoup.parse(html, seriesUrl)
                 eps = extractEpisodesFromSeriesDoc(doc, seriesUrl)
-                doc.selectFirst("h1.entry-title, .infox h1")?.text()?.takeIf { it.isNotBlank() }?.let {
+                doc.selectFirst("h1.entry-title, .infox h1, h2.film-name, h1")?.text()?.takeIf { it.isNotBlank() }?.let {
                     finalTitle = cleanTitleText(it)
                 }
                 if (desc.isBlank()) {
-                    desc = doc.selectFirst(".entry-content, .synp .entry-content, .synp")?.text()?.take(500) ?: ""
+                    desc = doc.selectFirst(".entry-content, .synp .entry-content, .synp, .film-description .text, .film-description")?.text()?.take(500) ?: ""
                 }
             } catch (_: Exception) {
             }
@@ -299,11 +320,37 @@ object AnimeScraper {
             val html = fetchText(epUrl, epUrl)
             direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
             val doc = Jsoup.parse(html, epUrl)
+
             val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src], iframe[data-src]")
             val src = iframe?.absUrl("src")?.ifBlank { iframe.absUrl("data-src") }?.trim() ?: ""
             if (src.startsWith("http")) embedUrl = src
 
-            // استخراج مستقیم MP4 از my.1anime.site/play/<id> -> /stream/<id>
+            if (embedUrl == epUrl) {
+                val dv = doc.selectFirst("[data-video], [data-embed]")
+                val dvVal = (dv?.attr("data-video")?.ifBlank { dv.attr("data-embed") } ?: "").trim()
+                if (dvVal.startsWith("http")) {
+                    embedUrl = dvVal
+                } else if (dvVal.startsWith("//")) {
+                    embedUrl = "https:$dvVal"
+                }
+            }
+
+            if (embedUrl == epUrl) {
+                for (el in doc.select("option[value], [data-embed], [data-video]")) {
+                    val v = (el.attr("value").ifBlank { el.attr("data-embed") }.ifBlank { el.attr("data-video") }).trim()
+                    if (v.length < 24) continue
+                    try {
+                        val dec = String(Base64.decode(v, Base64.DEFAULT), Charsets.UTF_8)
+                        val found = Regex("https?://[^\"'\\s<>]+").find(dec)?.value
+                        if (!found.isNullOrBlank() && (dec.contains("iframe", true) || found.contains("embed", true) || found.contains("play", true))) {
+                            embedUrl = found
+                            break
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
             if (direct.isNullOrBlank() && embedUrl.startsWith("http") && embedUrl != epUrl) {
                 if (embedUrl.contains("/play/")) {
                     val streamCandidate = embedUrl.replace("/play/", "/stream/")
