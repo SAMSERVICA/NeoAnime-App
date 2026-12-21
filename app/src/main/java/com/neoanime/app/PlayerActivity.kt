@@ -60,7 +60,7 @@ class PlayerActivity : ComponentActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val adDomains = listOf(
-        "doubleclick", "popads", "adsterra", "exoclick", "mgid",
+        "doubleclick", "popads", "adsterra", "exoclick", "mgid", "zamiaboort",
         "google-analytics", "histats", "googlesyndication", "popcash", "propellerads", "adskeeper"
     )
 
@@ -190,7 +190,6 @@ class PlayerActivity : ComponentActivity() {
         val options = arrayOf(
             "پلیر داخلی ۱ (ExoPlayer)",
             "پلیر داخلی ۲ (MediaPlayer)",
-            "پلیر داخلی ۳ (پخش مستقیم بدون تبلیغ)",
             "MX Player",
             "VLC",
             "سایر پلیرهای گوشی"
@@ -220,9 +219,6 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
                     2 -> {
-                        switchToWebFallback(playerView, surfaceView, loadingOverlay)
-                    }
-                    3 -> {
                         if (currentUrl.isNullOrBlank()) {
                             Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
@@ -234,14 +230,14 @@ class PlayerActivity : ComponentActivity() {
                             openInExternalPlayer(this, currentUrl, pkg)
                         }
                     }
-                    4 -> {
+                    3 -> {
                         if (currentUrl.isNullOrBlank()) {
                             Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
                             openInExternalPlayer(this, currentUrl, "org.videolan.vlc")
                         }
                     }
-                    5 -> {
+                    4 -> {
                         if (currentUrl.isNullOrBlank()) {
                             Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
@@ -271,6 +267,7 @@ class PlayerActivity : ComponentActivity() {
 
         val wv = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
             webChromeClient = WebChromeClient()
             settings.apply {
                 javaScriptEnabled = true
@@ -338,10 +335,9 @@ class PlayerActivity : ComponentActivity() {
         setContentView(root)
 
         fun startNativePlayback(streamUrl: String, reqHeaders: Map<String, String>) {
-            // خواندن کیس‌اینسنسیتیو هدرها + fallback به دامنه واقعی iframe (مثل https://my.1anime.site)
             val iframeOrigin = extractOrigin(currentEmbedUrl ?: epUrl)
             val refHeader = reqHeaders.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value
-                ?: (if (iframeOrigin.isNotBlank()) "$iframeOrigin/" else epUrl)
+                ?: (currentEmbedUrl ?: epUrl)
             val origHeader = reqHeaders.entries.firstOrNull { it.key.equals("origin", ignoreCase = true) }?.value
                 ?: iframeOrigin
             val cookieHeader = try { CookieManager.getInstance().getCookie(streamUrl) } catch (_: Exception) { null }
@@ -352,6 +348,7 @@ class PlayerActivity : ComponentActivity() {
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                embedWebView?.stopLoading()
                 embedWebView?.visibility = View.GONE
                 playerView.visibility = View.VISIBLE
 
@@ -371,10 +368,9 @@ class PlayerActivity : ComponentActivity() {
                     .also { exoPlayer = it }
                 playerView.player = player
 
-                // اگر ExoPlayer خطای 403 یا کدک گرفت، خودکار روی پلیر داخلی ۳ (iframe تمیز) سوییچ کن تا صفحه سیاه نماند
                 player.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
-                        switchToWebFallback(playerView, surfaceView, loadingOverlay)
+                        Toast.makeText(this@PlayerActivity, "خطا در پلیر ۱؛ از دکمه پلیرها گزینه دیگر را امتحان کنید", Toast.LENGTH_SHORT).show()
                     }
                 })
 
@@ -409,7 +405,7 @@ class PlayerActivity : ComponentActivity() {
                 val u = request?.url?.toString() ?: return false
                 val low = u.lowercase()
                 if (adDomains.any { low.contains(it) }) return true
-                if ((low.contains(".m3u8") || low.contains(".mp4")) && !low.contains(".ts")) {
+                if ((low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts")) {
                     if (streamCaptured.compareAndSet(false, true)) {
                         startNativePlayback(u, request.requestHeaders ?: emptyMap())
                         return true
@@ -427,18 +423,11 @@ class PlayerActivity : ComponentActivity() {
                 if ((low.contains(".vtt") || low.contains(".srt")) && capturedSubtitleUrl == null) {
                     capturedSubtitleUrl = u
                 }
-                val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4")) && !low.contains(".ts") && !low.contains("ads")
+                val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts") && !low.contains("ads")
                 if (isVideoStream && streamCaptured.compareAndSet(false, true)) {
                     startNativePlayback(u, request.requestHeaders ?: emptyMap())
                 }
                 return super.shouldInterceptRequest(view, request)
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(
-                    "(function(){var s=document.createElement('style');s.innerHTML='header,footer,nav,aside,.sidebar,.ads,[class*=banner],[class*=popup]{display:none!important;}body{background:#000!important;margin:0!important;}';document.head.appendChild(s);try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid');if(b)b.click();}catch(e){}})();",
-                    null
-                )
             }
         }
 
@@ -450,13 +439,14 @@ class PlayerActivity : ComponentActivity() {
                 startNativePlayback(directHint, mapOf("Referer" to ref))
                 return@launch
             }
-            wv.loadUrl(embedUrl, mapOf("Referer" to ref))
+            wv.visibility = View.VISIBLE
+            wv.loadUrl(embedUrl, mapOf("Referer" to epUrl))
 
             mainHandler.postDelayed({
                 if (!streamCaptured.get() && !isFinishing && !isDestroyed) {
                     loadingOverlay.visibility = View.GONE
                 }
-            }, 6500)
+            }, 7000)
         }
     }
 

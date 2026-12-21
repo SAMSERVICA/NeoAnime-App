@@ -90,7 +90,6 @@ object RemoteConfig {
                     if (u.startsWith("http")) sources.add(u)
                 }
             }
-            // سایت تست‌شده gogoanimetv.at همیشه اولویت اول است
             val merged = (defaultSources + sources).distinct()
             AnimeScraper.updateSources(merged)
             LiveConfig(

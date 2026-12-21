@@ -66,6 +66,32 @@ object AnimeScraper {
         }
     }
 
+    // بررسی سریع لینک /stream/ با درخواست 2 بایتی تا آدرس نهایی فایل MP4 بدون دانلود کل ویدیو استخراج شود
+    private fun resolveDirectVideoUrl(candidateUrl: String, referer: String): String? {
+        return try {
+            val req = Request.Builder()
+                .url(candidateUrl)
+                .header("User-Agent", UA)
+                .header("Referer", referer)
+                .header("Range", "bytes=0-1")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val ct = (resp.header("Content-Type") ?: "").lowercase()
+                val finalUrl = resp.request.url.toString()
+                if (ct.contains("video/") || ct.contains("mpegurl") || ct.contains("octet-stream") ||
+                    finalUrl.lowercase().contains(".mp4") || finalUrl.lowercase().contains(".m3u8")
+                ) {
+                    finalUrl
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun cleanTitleText(raw: String): String {
         var t = raw.replace(Regex("\\s+"), " ").trim()
         t = t.replace(Regex("\\s*Episode\\s+\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
@@ -79,7 +105,6 @@ object AnimeScraper {
         return t
     }
 
-    // تبدیل قطعی لینک قسمت (مثلاً /kill-blue-episode-12/) به صفحه اصلی سریال (/anime/kill-blue/)
     private fun toSeriesUrl(rawUrl: String): String {
         val m = Regex("^(https?://[^/]+)/([^/]+)-episode-\\d+(?:\\.\\d+)?/?.*$", RegexOption.IGNORE_CASE).find(rawUrl.trim())
         if (m != null) {
@@ -134,7 +159,6 @@ object AnimeScraper {
     suspend fun fetchHomeCatalog(): HomeCatalog = withContext(Dispatchers.IO) {
         for (base in liveSources) {
             try {
-                // خواندن مستقیم صفحات /anime/ تا همه کارت‌ها صفحه سریال واقعی با همه قسمت‌ها باشند
                 val ongoing = parseSiteCards(fetchText("$base/anime/?status=ongoing&order=update", "$base/"), base)
                 val updated = try {
                     parseSiteCards(fetchText("$base/anime/?order=update", "$base/"), base)
@@ -197,7 +221,6 @@ object AnimeScraper {
         val slug = extractSeriesSlug(seriesUrl)
         val byNumber = LinkedHashMap<String, EpisodeItem>()
 
-        // روش ۱ (دقیق‌ترین و بدون هیچ پرش): فقط لینک‌هایی که دقیقاً اسلاگ همین انیمه + -episode- دارند
         if (!slug.isNullOrBlank()) {
             val epRegex = Regex("/${Regex.escape(slug)}-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE)
             for (a in cleanDoc.select("a[href]")) {
@@ -212,7 +235,6 @@ object AnimeScraper {
             }
         }
 
-        // روش ۲ (پشتیبان برای قالب‌های دیگر): فقط داخل .eplister
         if (byNumber.isEmpty()) {
             for (a in cleanDoc.select(".eplister ul li a, .episodelist ul li a")) {
                 val epUrl = a.absUrl("href").trim()
@@ -271,6 +293,8 @@ object AnimeScraper {
     suspend fun getEmbedAndDirectHints(epUrl: String): Triple<String?, String, String> = withContext(Dispatchers.IO) {
         var direct: String? = null
         var embedUrl = epUrl
+        var bestReferer = epUrl
+
         try {
             val html = fetchText(epUrl, epUrl)
             direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
@@ -278,8 +302,37 @@ object AnimeScraper {
             val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src], iframe[data-src]")
             val src = iframe?.absUrl("src")?.ifBlank { iframe.absUrl("data-src") }?.trim() ?: ""
             if (src.startsWith("http")) embedUrl = src
+
+            // استخراج مستقیم MP4 از my.1anime.site/play/<id> -> /stream/<id>
+            if (direct.isNullOrBlank() && embedUrl.startsWith("http") && embedUrl != epUrl) {
+                if (embedUrl.contains("/play/")) {
+                    val streamCandidate = embedUrl.replace("/play/", "/stream/")
+                    val resolved = resolveDirectVideoUrl(streamCandidate, embedUrl)
+                    if (!resolved.isNullOrBlank()) {
+                        direct = resolved
+                        bestReferer = embedUrl
+                    }
+                }
+                if (direct.isNullOrBlank()) {
+                    val embHtml = fetchText(embedUrl, epUrl)
+                    val directInEmbed = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(embHtml)?.value
+                    if (!directInEmbed.isNullOrBlank()) {
+                        direct = directInEmbed
+                        bestReferer = embedUrl
+                    } else {
+                        val streamUrl = Regex("https?://[^\"'\\s<>]+/stream/[^\"'\\s<>]+").find(embHtml)?.value
+                        if (!streamUrl.isNullOrBlank()) {
+                            val resolved = resolveDirectVideoUrl(streamUrl, embedUrl)
+                            if (!resolved.isNullOrBlank()) {
+                                direct = resolved
+                                bestReferer = embedUrl
+                            }
+                        }
+                    }
+                }
+            }
         } catch (_: Exception) {
         }
-        Triple(direct, embedUrl, epUrl)
+        Triple(direct, embedUrl, bestReferer)
     }
 }
