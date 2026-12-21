@@ -1,21 +1,13 @@
 package com.neoanime.app
 
 import android.content.Context
-import android.net.Uri
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
 object SubtitleTranslator {
-    enum class SubEngine { GOOGLE, MYMEMORY }
-
     private data class Cue(
         val startTs: String,
         val endTs: String,
@@ -24,115 +16,53 @@ object SubtitleTranslator {
         var text: String
     )
 
-    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-    private val aiHttp = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
-
-    @Volatile private var aiDisabledForSession = false
-    @Volatile private var myMemoryExhausted = false
-
     private fun md5(input: String): String =
         MessageDigest.getInstance("MD5").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    fun translateUrlSync(
-        context: Context,
-        subUrl: String,
-        referer: String,
-        engine: SubEngine = SubEngine.GOOGLE
-    ): Pair<File?, String> {
-        val cacheTag = if (engine == SubEngine.MYMEMORY) "mm" else "gg"
-        val cached = File(context.cacheDir, "sub_fa_${cacheTag}_${md5(subUrl)}.vtt")
-        if (cached.exists() && cached.length() > 20) return cached to cacheTag
+    fun translateLiveLine(englishText: String): String {
+        val cleaned = englishText.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isBlank()) return ""
+        val translated = translateSingleGoogle(cleaned)
+        return polishPersian(translated, colloquial = true)
+    }
+
+    fun translateUrlSync(context: Context, subUrl: String, referer: String): File? {
+        val cached = File(context.cacheDir, "sub_fa_auto_${md5(subUrl)}.vtt")
+        if (cached.exists() && cached.length() > 20) return cached
 
         val req = Request.Builder().url(subUrl).header("User-Agent", AnimeScraper.UA).header("Referer", referer).build()
         val raw = AnimeScraper.http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null to "err"
-            resp.body?.string() ?: return null to "err"
+            if (!resp.isSuccessful) return null
+            resp.body?.string() ?: return null
         }
-        return translateRawToFile(context, raw, subUrl, engine)
-    }
-
-    fun translateLocalUriSync(
-        context: Context,
-        uri: Uri,
-        engine: SubEngine = SubEngine.GOOGLE
-    ): Pair<File?, String> {
-        val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
-            stream.bufferedReader(Charsets.UTF_8).readText()
-        } ?: return null to "err"
-        return translateRawToFile(context, raw, uri.toString() + "_" + raw.length, engine)
-    }
-
-    private fun translateRawToFile(
-        context: Context,
-        raw: String,
-        keySeed: String,
-        engine: SubEngine
-    ): Pair<File?, String> {
         val parsed = parseCues(raw)
-        if (parsed.isEmpty()) return null to "err"
+        if (parsed.isEmpty()) return null
         val cues = mergeBrokenCues(parsed)
-
-        var usedAiCount = 0
-        var usedMmCount = 0
-        val prevBuffer = ArrayList<String>()
-
-        val maxLines = if (engine == SubEngine.MYMEMORY) 4 else 12
-        val maxChars = if (engine == SubEngine.MYMEMORY) 350 else 750
 
         var i = 0
         while (i < cues.size) {
             val chunk = ArrayList<Cue>()
             var chars = 0
-            while (i < cues.size && chunk.size < maxLines) {
+            while (i < cues.size && chunk.size < 12) {
                 val len = cues[i].text.length + 1
-                if (chunk.isNotEmpty() && chars + len > maxChars) break
+                if (chunk.isNotEmpty() && chars + len > 750) break
                 chunk.add(cues[i])
                 chars += len
                 i++
             }
             val srcLines = chunk.map { it.text }
-
-            val aiLines = translateBatchViaAi(srcLines, prevBuffer.takeLast(5))
-            val finalLines = when {
-                aiLines != null -> {
-                    usedAiCount++
-                    aiLines
-                }
-                engine == SubEngine.MYMEMORY -> {
-                    val mmLines = translateBatchMyMemory(srcLines)
-                    if (mmLines != null) {
-                        usedMmCount++
-                        mmLines.map { polishPersian(it, colloquial = true) }
-                    } else {
-                        translateBatchGoogle(srcLines).map { polishPersian(it, colloquial = true) }
-                    }
-                }
-                else -> {
-                    translateBatchGoogle(srcLines).map { polishPersian(it, colloquial = true) }
-                }
-            }
-
+            val translated = translateBatchGoogle(srcLines).map { polishPersian(it, colloquial = true) }
             for (k in chunk.indices) {
-                chunk[k].text = finalLines.getOrElse(k) { chunk[k].text }
+                chunk[k].text = translated.getOrElse(k) { chunk[k].text }
             }
-            prevBuffer.addAll(srcLines)
         }
 
-        val usedTag = when {
-            usedAiCount > 0 -> "ai"
-            usedMmCount > 0 -> "mymemory"
-            else -> "google"
-        }
-        val outFile = File(context.cacheDir, "sub_fa_${usedTag}_${md5(keySeed)}.vtt")
         val sb = StringBuilder("WEBVTT\n\n")
         cues.forEachIndexed { idx, cue ->
             sb.append("${idx + 1}\n${cue.startTs} --> ${cue.endTs}\n\u200F${cue.text}\n\n")
         }
-        outFile.writeText(sb.toString(), Charsets.UTF_8)
-        return outFile to usedTag
+        cached.writeText(sb.toString(), Charsets.UTF_8)
+        return cached
     }
 
     private fun parseTsMs(ts: String): Long = try {
@@ -312,72 +242,9 @@ object SubtitleTranslator {
         return s.replace(Regex("[ \\t]+"), " ").trim()
     }
 
-    private fun translateBatchViaAi(lines: List<String>, prevContext: List<String>): List<String>? {
-        if (aiDisabledForSession) return null
-        return try {
-            val url = "${RemoteConfig.panelBaseUrl()}/api/translate-subs"
-            val body = JSONObject()
-                .put("lines", JSONArray(lines))
-                .put("context", JSONArray(prevContext))
-            val req = Request.Builder()
-                .url(url)
-                .post(body.toString().toRequestBody(JSON_MEDIA))
-                .header("User-Agent", AnimeScraper.UA)
-                .build()
-            aiHttp.newCall(req).execute().use { resp ->
-                if (resp.code == 404 || resp.code == 503) {
-                    aiDisabledForSession = true
-                    return null
-                }
-                if (!resp.isSuccessful) return null
-                val obj = JSONObject(resp.body?.string() ?: "{}")
-                val arr = obj.optJSONArray("lines") ?: return null
-                if (arr.length() != lines.size) return null
-                (0 until arr.length()).map { arr.optString(it, lines[it]) }
-            }
-        } catch (_: Exception) {
-            aiDisabledForSession = true
-            null
-        }
-    }
-
-    private fun translateBatchMyMemory(lines: List<String>): List<String>? {
-        if (myMemoryExhausted || lines.isEmpty()) return null
-        return try {
-            val joined = lines.joinToString("\n")
-            if (joined.length > 420) return null
-            val q = URLEncoder.encode(joined, "UTF-8")
-            val url = "https://api.mymemory.translated.net/get?q=$q&langpair=en|fa"
-            val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
-            val body = AnimeScraper.http.newCall(req).execute().use { resp ->
-                if (resp.code == 429) {
-                    myMemoryExhausted = true
-                    return null
-                }
-                if (!resp.isSuccessful) return null
-                resp.body?.string() ?: return null
-            }
-            val obj = JSONObject(body)
-            if (obj.optBoolean("quotaFinished", false)) {
-                myMemoryExhausted = true
-                return null
-            }
-            if (obj.optInt("responseStatus", 0) != 200) return null
-            val txt = obj.optJSONObject("responseData")?.optString("translatedText", "") ?: return null
-            if (txt.isBlank() || txt.contains("MYMEMORY WARNING", ignoreCase = true)) {
-                myMemoryExhausted = true
-                return null
-            }
-            val out = txt.trim().split("\n").map { it.trim() }
-            if (out.size == lines.size) out else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun translateSingleGoogle(line: String): String = try {
         val q = URLEncoder.encode(line, "UTF-8")
-        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
+        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=fa&dt=t&q=$q"
         val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
         val body = AnimeScraper.http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return line
@@ -399,7 +266,7 @@ object SubtitleTranslator {
         if (lines.size == 1) return listOf(translateSingleGoogle(lines[0]))
         return try {
             val q = URLEncoder.encode(lines.joinToString("\n"), "UTF-8")
-            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=fa&dt=t&q=$q"
             val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
             val body = AnimeScraper.http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return lines

@@ -11,8 +11,8 @@ android {
         applicationId = "com.kurostream.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 16
-        versionName = "5.1"
+        versionCode = 17
+        versionName = "5.2"
     }
 
     buildTypes {
@@ -54,4 +54,5 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-datasource:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

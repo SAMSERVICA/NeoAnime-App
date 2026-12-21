@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 
 @Composable
 fun GlassAuthScreen(
@@ -115,26 +116,13 @@ fun GlassAuthScreen(
             )
         }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 20.dp, end = 18.dp)
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.22f))
-                .clickable(enabled = !authLoading) { onDismiss() },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Default.Close, contentDescription = "بستن", tint = Color.White, modifier = Modifier.size(20.dp))
-        }
-
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
                     .imePadding()
-                    .padding(horizontal = 28.dp, vertical = 28.dp),
+                    .padding(horizontal = 24.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -144,7 +132,7 @@ fun GlassAuthScreen(
                 ) {
                     Column(
                         modifier = Modifier
-                            .padding(top = 48.dp)
+                            .padding(top = 42.dp)
                             .fillMaxWidth()
                             .shadow(16.dp, RoundedCornerShape(26.dp), ambientColor = Color(0x44071E3D), spotColor = Color(0x55071E3D))
                             .clip(RoundedCornerShape(26.dp))
@@ -160,32 +148,30 @@ fun GlassAuthScreen(
                                 )
                             )
                             .border(BorderStroke(1.dp, Color(0x66FFFFFF)), RoundedCornerShape(26.dp))
-                            .padding(start = 26.dp, end = 26.dp, top = 68.dp, bottom = 28.dp),
+                            .padding(start = 24.dp, end = 24.dp, top = 58.dp, bottom = 22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (isRegisterMode) {
-                            Text(
-                                text = "ساخت حساب کاربری جدید",
-                                color = navy,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(bottom = 14.dp)
-                            )
-                        }
+                        Text(
+                            text = if (isRegisterMode) "ساخت حساب کاربری جدید" else "ورود به حساب کاربری",
+                            color = navy,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(bottom = 12.dp)
+                        )
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
+                                .height(46.dp)
                                 .clip(RoundedCornerShape(2.dp))
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(46.dp)
                                     .background(navy),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
                             }
                             Box(
                                 modifier = Modifier
@@ -196,7 +182,7 @@ fun GlassAuthScreen(
                                 contentAlignment = Alignment.CenterStart
                             ) {
                                 if (emailInput.isEmpty()) {
-                                    Text("Email ID / ایمیل", color = placeholderCol, fontSize = 13.5.sp)
+                                    Text("Email ID / ایمیل", color = placeholderCol, fontSize = 13.sp)
                                 }
                                 BasicTextField(
                                     value = emailInput,
@@ -213,21 +199,21 @@ fun GlassAuthScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(14.dp))
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
+                                .height(46.dp)
                                 .clip(RoundedCornerShape(2.dp))
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(46.dp)
                                     .background(navy),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
                             }
                             Row(
                                 modifier = Modifier
@@ -239,7 +225,7 @@ fun GlassAuthScreen(
                             ) {
                                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                                     if (passInput.isEmpty()) {
-                                        Text("Password / رمز عبور", color = placeholderCol, fontSize = 13.5.sp)
+                                        Text("Password / رمز عبور", color = placeholderCol, fontSize = 13.sp)
                                     }
                                     BasicTextField(
                                         value = passInput,
@@ -270,7 +256,7 @@ fun GlassAuthScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(18.dp))
+                        Spacer(Modifier.height(14.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -312,7 +298,7 @@ fun GlassAuthScreen(
                         }
 
                         if (!authMsg.isNullOrBlank()) {
-                            Spacer(Modifier.height(12.dp))
+                            Spacer(Modifier.height(10.dp))
                             Text(
                                 text = authMsg,
                                 color = Color(0xFFB00D3B),
@@ -326,14 +312,14 @@ fun GlassAuthScreen(
 
                     Box(
                         modifier = Modifier
-                            .size(96.dp)
+                            .size(86.dp)
                             .shadow(10.dp, CircleShape)
                             .clip(CircleShape)
                             .background(navy),
                         contentAlignment = Alignment.Center
                     ) {
-                        Canvas(modifier = Modifier.size(50.dp)) {
-                            val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                        Canvas(modifier = Modifier.size(44.dp)) {
+                            val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                             drawCircle(
                                 color = Color.White,
                                 radius = size.width * 0.21f,
@@ -353,7 +339,7 @@ fun GlassAuthScreen(
                                 color = Color.White,
                                 start = Offset(size.width * 0.14f, size.height * 0.88f),
                                 end = Offset(size.width * 0.86f, size.height * 0.88f),
-                                strokeWidth = 2.8.dp.toPx(),
+                                strokeWidth = 2.6.dp.toPx(),
                                 cap = StrokeCap.Round
                             )
                         }
@@ -364,7 +350,7 @@ fun GlassAuthScreen(
                     modifier = Modifier
                         .widthIn(max = 240.dp)
                         .fillMaxWidth(0.68f)
-                        .height(50.dp)
+                        .height(46.dp)
                         .shadow(10.dp, RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp))
                         .clip(RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp))
                         .background(
@@ -396,20 +382,36 @@ fun GlassAuthScreen(
                     }
                 }
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(14.dp))
 
                 Text(
                     text = if (isRegisterMode) "قبلاً حساب دارید؟ وارد شوید" else "حساب کاربری ندارید؟ ثبت‌نام کنید",
-                    color = Color.White.copy(alpha = 0.92f),
-                    fontSize = 13.sp,
+                    color = Color.White.copy(alpha = 0.94f),
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black.copy(alpha = 0.16f))
+                        .background(Color.Black.copy(alpha = 0.22f))
                         .clickable(enabled = !authLoading) { onToggleMode() }
                         .padding(horizontal = 18.dp, vertical = 8.dp)
                 )
             }
+        }
+
+        // دکمه بستن در بالاترین لایه تا همیشه لمس را دریافت کند
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .zIndex(10f)
+                .padding(top = 18.dp, end = 18.dp)
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.28f))
+                .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
+                .clickable(enabled = !authLoading) { onDismiss() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Close, contentDescription = "بستن", tint = Color.White, modifier = Modifier.size(22.dp))
         }
     }
 }

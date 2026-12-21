@@ -148,7 +148,7 @@ fun KuroStreamApp() {
         var selGenre by remember { mutableStateOf("" to "همه ژانرها") }
         var selStatus by remember { mutableStateOf("" to "همه وضعیت‌ها") }
         var selType by remember { mutableStateOf("" to "همه نوع‌ها") }
-        var selOrder by remember { mutableStateOf("popular" to "محبوب‌ترین") }
+        var selOrder by remember { mutableStateOf("update" to "جدیدترین") }
 
         var loading by remember { mutableStateOf(false) }
         var searchEmptyMsg by remember { mutableStateOf<String?>(null) }
@@ -246,7 +246,7 @@ fun KuroStreamApp() {
                     userProfile = prof
                     showAuthScreen = false
                     refreshCloudLibrary(tok)
-                    Toast.makeText(ctx, "خوش آمدید", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, if (isRegisterMode) "ثبت‌نام با موفقیت انجام شد" else "خوش آمدید", Toast.LENGTH_SHORT).show()
                     val target = pendingAnime
                     pendingAnime = null
                     if (target != null) openAnime(target)
@@ -445,12 +445,27 @@ fun KuroStreamApp() {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         FilterDropdownCard(
                                             "ژانرها", selGenre.second, Icons.Default.GridView,
-                                            listOf("" to "همه ژانرها", "action" to "اکشن", "fantasy" to "فانتزی", "adventure" to "ماجراجویی", "sci-fi" to "علمی‌تخیلی", "romance" to "عاشقانه", "comedy" to "کمدی", "drama" to "درام"),
+                                            listOf(
+                                                "" to "همه ژانرها",
+                                                "action" to "اکشن",
+                                                "fantasy" to "فانتزی",
+                                                "adventure" to "ماجراجویی",
+                                                "sci-fi" to "علمی‌تخیلی",
+                                                "romance" to "عاشقانه",
+                                                "comedy" to "کمدی",
+                                                "drama" to "درام",
+                                                "shounen" to "شونن",
+                                                "mystery" to "معمایی"
+                                            ),
                                             { selGenre = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                         )
                                         FilterDropdownCard(
                                             "وضعیت", selStatus.second, Icons.Default.Visibility,
-                                            listOf("" to "همه وضعیت‌ها", "ongoing" to "در حال پخش", "completed" to "پایان‌یافته"),
+                                            listOf(
+                                                "" to "همه وضعیت‌ها",
+                                                "ongoing" to "در حال پخش",
+                                                "completed" to "پایان‌یافته"
+                                            ),
                                             { selStatus = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                         )
                                     }
@@ -458,22 +473,47 @@ fun KuroStreamApp() {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         FilterDropdownCard(
                                             "نوع", selType.second, Icons.Default.Tv,
-                                            listOf("" to "همه نوع‌ها", "TV" to "سریالی", "Movie" to "سینمایی", "OVA" to "OVA"),
+                                            listOf(
+                                                "" to "همه نوع‌ها",
+                                                "tv" to "سریالی (TV)",
+                                                "movie" to "سینمایی (Movie)",
+                                                "ova" to "OVA",
+                                                "ona" to "ONA"
+                                            ),
                                             { selType = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                         )
                                         FilterDropdownCard(
                                             "مرتب‌سازی", selOrder.second, Icons.Default.SwapVert,
-                                            listOf("popular" to "محبوب‌ترین", "update" to "جدیدترین", "latest" to "تازه‌اضافه‌شده"),
+                                            listOf(
+                                                "update" to "جدیدترین",
+                                                "latest" to "تازه‌اضافه‌شده",
+                                                "popular" to "محبوب‌ترین",
+                                                "oldest" to "قدیمی‌ترین",
+                                                "title" to "حروف الفبا (A-Z)"
+                                            ),
                                             { selOrder = it }, cardBg, borderColor, textMain, textSub, Modifier.weight(1f)
                                         )
                                     }
                                     Spacer(Modifier.height(18.dp))
-                                    Button(
-                                        onClick = { executeSearch() },
-                                        colors = ButtonDefaults.buttonColors(containerColor = primary),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth().height(48.dp)
-                                    ) { Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp) }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                        Button(
+                                            onClick = { executeSearch() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = primary),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1.6f).height(48.dp)
+                                        ) { Text("اعمال فیلتر", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                searchQuery = ""
+                                                selGenre = "" to "همه ژانرها"
+                                                selStatus = "" to "همه وضعیت‌ها"
+                                                selType = "" to "همه نوع‌ها"
+                                                selOrder = "update" to "جدیدترین"
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f).height(48.dp)
+                                        ) { Text("پاکسازی", color = textMain, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp) }
+                                    }
                                 }
                             } else {
                                 Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {

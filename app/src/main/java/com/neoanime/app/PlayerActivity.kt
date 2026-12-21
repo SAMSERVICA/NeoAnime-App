@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -21,8 +23,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.webkit.*
 import android.widget.FrameLayout
@@ -45,21 +47,30 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PlayerActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaPlayer: MediaPlayer? = null
+    private var mpSurface: Surface? = null
     private var embedWebView: WebView? = null
+
     private var playerViewRef: PlayerView? = null
-    private var surfaceViewRef: SurfaceView? = null
+    private var mpTextureViewRef: TextureView? = null
     private var loadingOverlayRef: View? = null
     private var rootFrameRef: FrameLayout? = null
     private var topBarRef: LinearLayout? = null
+    private var subToggleBtnRef: TextView? = null
+    private var liveSubBoxRef: TextView? = null
 
     private var mpControlsOverlay: LinearLayout? = null
     private var mpSeekBar: SeekBar? = null
@@ -68,16 +79,22 @@ class PlayerActivity : ComponentActivity() {
     private var mpPlayPauseBtn: TextView? = null
 
     private val streamCaptured = AtomicBoolean(false)
+    private val ocrBusy = AtomicBoolean(false)
     @Volatile private var mpPrepared = false
     private var isUserSeeking = false
-    @Volatile private var pendingSubEngine = SubtitleTranslator.SubEngine.GOOGLE
+    @Volatile private var livePersianSubEnabled = true
+    @Volatile private var hasSoftSubtitle = false
 
     @Volatile private var capturedStreamUrl: String? = null
     @Volatile private var capturedReferer: String? = null
     @Volatile private var capturedOrigin: String? = null
     @Volatile private var capturedSubtitleUrl: String? = null
     @Volatile private var currentEmbedUrl: String? = null
-    @Volatile private var currentSubtitleFile: java.io.File? = null
+
+    private var textRecognizer: TextRecognizer? = null
+    private val liveTransCache = ConcurrentHashMap<String, String>()
+    @Volatile private var lastOcrNorm = ""
+    private var emptyOcrTicks = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val adDomains = listOf(
@@ -94,8 +111,8 @@ class PlayerActivity : ComponentActivity() {
     private val mpProgressRunnable = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
-            val sv = surfaceViewRef
-            if (mp != null && mpPrepared && sv?.visibility == View.VISIBLE && !isUserSeeking) {
+            val tv = mpTextureViewRef
+            if (mp != null && mpPrepared && tv?.visibility == View.VISIBLE && !isUserSeeking) {
                 try {
                     val dur = mp.duration.coerceAtLeast(0)
                     val pos = mp.currentPosition.coerceIn(0, dur.coerceAtLeast(1))
@@ -111,9 +128,15 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private val subPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            applyLocalSubtitle(uri, pendingSubEngine)
+    // موتور زنده خواندن زیرنویس انگلیسی از تصویر ویدیو (OCR) و ترجمه خودکار به فارسی
+    private val liveOcrRunnable = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed) {
+                if (livePersianSubEnabled && !hasSoftSubtitle) {
+                    captureAndTranslateFrame()
+                }
+                mainHandler.postDelayed(this, 650)
+            }
         }
     }
 
@@ -141,72 +164,151 @@ class PlayerActivity : ComponentActivity() {
         false
     }
 
-    private fun makePillButton(label: String, bgColorHex: String, onClick: () -> Unit): TextView {
-        val bg = GradientDrawable().apply {
-            setColor(Color.parseColor(bgColorHex))
-            cornerRadius = dp(20).toFloat()
-            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+    private fun isSimilar(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (a.isEmpty() || b.isEmpty()) return false
+        val maxLen = maxOf(a.length, b.length)
+        if (kotlin.math.abs(a.length - b.length) > maxLen * 0.35) return false
+        val aWords = a.split(" ").filter { it.length >= 2 }.toSet()
+        val bWords = b.split(" ").filter { it.length >= 2 }.toSet()
+        if (aWords.isEmpty() || bWords.isEmpty()) return a == b
+        val common = aWords.intersect(bWords).size
+        return common.toFloat() / maxOf(aWords.size, bWords.size) >= 0.78f
+    }
+
+    private fun captureAndTranslateFrame() {
+        val pv = playerViewRef
+        val mpTv = mpTextureViewRef
+        val activeTv: TextureView? = when {
+            pv?.visibility == View.VISIBLE && exoPlayer?.isPlaying == true -> pv.videoSurfaceView as? TextureView
+            mpTv?.visibility == View.VISIBLE && mpPrepared && mediaPlayer?.isPlaying == true -> mpTv
+            else -> null
         }
+        if (activeTv == null || !activeTv.isAvailable) return
+        if (!ocrBusy.compareAndSet(false, true)) return
+
+        val full: Bitmap? = try {
+            activeTv.getBitmap(640, 360)
+        } catch (_: Exception) {
+            null
+        }
+        if (full == null || full.width < 32 || full.height < 32) {
+            ocrBusy.set(false)
+            return
+        }
+
+        // برش ۳۰ درصد پایینی تصویر (محل استاندارد زیرنویس انیمه)
+        val cropTop = (full.height * 0.68f).toInt().coerceIn(0, full.height - 16)
+        val cropHeight = (full.height - cropTop).coerceAtLeast(16)
+        val cropped: Bitmap = try {
+            Bitmap.createBitmap(full, 0, cropTop, full.width, cropHeight)
+        } catch (_: Exception) {
+            full.recycle()
+            ocrBusy.set(false)
+            return
+        }
+        full.recycle()
+
+        val recognizer = textRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+            textRecognizer = it
+        }
+        recognizer.process(InputImage.fromBitmap(cropped, 0))
+            .addOnSuccessListener { result ->
+                val rawLines = result.textBlocks
+                    .sortedBy { it.boundingBox?.top ?: 0 }
+                    .flatMap { it.lines }
+                    .map { it.text.trim() }
+                    .filter { it.isNotEmpty() }
+                val joined = rawLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+                val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
+
+                if (letterCount < 3) {
+                    emptyOcrTicks++
+                    if (emptyOcrTicks >= 2) {
+                        lastOcrNorm = ""
+                        liveSubBoxRef?.visibility = View.GONE
+                    }
+                    return@addOnSuccessListener
+                }
+
+                emptyOcrTicks = 0
+                val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
+                if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) return@addOnSuccessListener
+
+                lastOcrNorm = norm
+                val cached = liveTransCache[norm]
+                if (cached != null) {
+                    showLivePersianSub(cached)
+                    return@addOnSuccessListener
+                }
+
+                val targetNorm = norm
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val fa = SubtitleTranslator.translateLiveLine(joined)
+                    if (fa.isNotBlank()) {
+                        if (liveTransCache.size > 400) liveTransCache.clear()
+                        liveTransCache[targetNorm] = fa
+                        withContext(Dispatchers.Main) {
+                            if (livePersianSubEnabled && lastOcrNorm == targetNorm) {
+                                showLivePersianSub(fa)
+                            }
+                        }
+                    }
+                }
+            }
+            .addOnCompleteListener {
+                cropped.recycle()
+                ocrBusy.set(false)
+            }
+    }
+
+    private fun showLivePersianSub(faText: String) {
+        val box = liveSubBoxRef ?: return
+        if (!livePersianSubEnabled) {
+            box.visibility = View.GONE
+            return
+        }
+        box.text = "\u200F$faText"
+        box.visibility = View.VISIBLE
+        box.bringToFront()
+        topBarRef?.bringToFront()
+    }
+
+    private fun styleTopButton(btn: TextView, bgHex: String) {
+        btn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(19).toFloat()
+            setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+        }
+    }
+
+    private fun makeUniformTopButton(label: String, bgHex: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 12f
+            textSize = 12.5f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = bg
-            setPadding(dp(14), dp(7), dp(14), dp(7))
+            gravity = Gravity.CENTER
+            minHeight = dp(38)
+            setPadding(dp(16), 0, dp(16), 0)
+            styleTopButton(this, bgHex)
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
         }
     }
 
-    private fun showSubEngineDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#191C26"))
-            setPadding(dp(18), dp(18), dp(18), dp(14))
+    private fun updateSubToggleUi() {
+        val btn = subToggleBtnRef ?: return
+        if (livePersianSubEnabled) {
+            btn.text = "زیرنویس فارسی: روشن"
+            styleTopButton(btn, "#E61B7A46")
+        } else {
+            btn.text = "زیرنویس فارسی: خاموش"
+            styleTopButton(btn, "#CC191C26")
+            liveSubBoxRef?.visibility = View.GONE
+            lastOcrNorm = ""
         }
-        box.addView(TextView(this).apply {
-            text = "انتخاب موتور ترجمه فارسی (رایگان)"
-            setTextColor(Color.WHITE)
-            textSize = 15.5f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            gravity = Gravity.END
-            setPadding(0, 0, 0, dp(12))
-        })
-
-        val dialog = AlertDialog.Builder(this).setView(box).create()
-        val choices = listOf(
-            "روان و سریع (Google + ویرایشگر محاوره)" to SubtitleTranslator.SubEngine.GOOGLE,
-            "محاوره‌ای‌تر (MyMemory + پشتیبان Google)" to SubtitleTranslator.SubEngine.MYMEMORY
-        )
-        choices.forEach { (label, eng) ->
-            val row = TextView(this).apply {
-                text = label
-                setTextColor(Color.parseColor("#F5F6FA"))
-                textSize = 13.5f
-                textDirection = View.TEXT_DIRECTION_RTL
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#232735"))
-                    cornerRadius = dp(10).toFloat()
-                }
-                setPadding(dp(16), dp(13), dp(16), dp(13))
-                setOnClickListener {
-                    dialog.dismiss()
-                    pendingSubEngine = eng
-                    subPickerLauncher.launch(arrayOf("application/x-subrip", "text/vtt", "text/plain", "*/*"))
-                }
-            }
-            box.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
-            })
-        }
-        dialog.show()
-        dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
-            setColor(Color.parseColor("#191C26"))
-            cornerRadius = dp(16).toFloat()
-        })
     }
 
     private fun seekMediaPlayerTo(targetMs: Int) {
@@ -238,7 +340,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         if (url.lowercase().contains(".m3u8")) {
-            Toast.makeText(this, "این سرور از لینک تکه‌تکه (HLS) استفاده می‌کند و دانلود مستقیم ندارد", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "این سرور دانلود مستقیم ندارد", Toast.LENGTH_LONG).show()
             return
         }
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
@@ -282,60 +384,20 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun applyLocalSubtitle(uri: Uri, engine: SubtitleTranslator.SubEngine) {
-        val streamUrl = capturedStreamUrl
-        if (streamUrl.isNullOrBlank()) {
-            Toast.makeText(this, "ابتدا صبر کنید ویدیو لود شود", Toast.LENGTH_SHORT).show()
-            return
-        }
-        Toast.makeText(this, "در حال ادغام جملات و ترجمه فارسی زیرنویس...", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val (subFile, usedTag) = withContext(Dispatchers.IO) {
-                SubtitleTranslator.translateLocalUriSync(applicationContext, uri, engine)
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (subFile == null || !subFile.exists()) {
-                Toast.makeText(this@PlayerActivity, "فایل زیرنویس قابل خواندن نبود", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            currentSubtitleFile = subFile
-            val pv = playerViewRef ?: return@launch
-            val sv = surfaceViewRef ?: return@launch
-            releaseMediaPlayer()
-            mpControlsOverlay?.visibility = View.GONE
-            sv.visibility = View.GONE
-            pv.visibility = View.VISIBLE
-
-            val player = exoPlayer ?: return@launch
-            val resumePos = player.currentPosition.coerceAtLeast(0L)
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
-                .setMimeType(MimeTypes.TEXT_VTT)
-                .setLanguage("fa")
-                .setLabel("فارسی")
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            val item = MediaItem.Builder()
-                .setUri(Uri.parse(streamUrl))
-                .setSubtitleConfigurations(listOf(subConfig))
-                .build()
-            player.setMediaItem(item, resumePos)
-            player.prepare()
-            player.playWhenReady = true
-            topBarRef?.bringToFront()
-
-            val msg = when (usedTag) {
-                "ai" -> "زیرنویس فارسی هوشمند فعال شد"
-                "mymemory" -> "زیرنویس محاوره‌ای (MyMemory + ویرایشگر فارسی) فعال شد"
-                else -> "زیرنویس فارسی روان (Google + ویرایشگر محاوره) فعال شد"
-            }
-            Toast.makeText(this@PlayerActivity, msg, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun openInExternalPlayer(context: Context, streamUrl: String, preferredPackage: String? = null) {
+    private fun openInExternalPlayer(
+        context: Context,
+        streamUrl: String,
+        preferredPackage: String? = null,
+        useChooser: Boolean = false
+    ) {
         val uri = Uri.parse(streamUrl)
+        val mime = when {
+            streamUrl.lowercase().contains(".m3u8") -> "application/x-mpegURL"
+            streamUrl.lowercase().contains(".mp4") -> "video/mp4"
+            else -> "video/*"
+        }
         val baseIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "video/*")
+            setDataAndType(uri, mime)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("title", intent.getStringExtra("title") ?: "Anime")
             val ref = capturedReferer ?: currentEmbedUrl ?: ""
@@ -350,31 +412,45 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             try {
-                startActivity(baseIntent.setPackage(preferredPackage))
+                startActivity(Intent(baseIntent).setPackage(preferredPackage))
                 return
             } catch (_: ActivityNotFoundException) {
             }
         }
 
         try {
-            startActivity(Intent.createChooser(baseIntent, "انتخاب پلیر ویدیو"))
+            if (useChooser) {
+                startActivity(Intent.createChooser(baseIntent, "انتخاب پلیر ویدیو"))
+            } else {
+                // باز کردن مستقیم با پلیر پیش‌فرض گوشی
+                startActivity(baseIntent)
+            }
         } catch (_: Exception) {
-            Toast.makeText(context, "پلیر مناسبی روی گوشی پیدا نشد", Toast.LENGTH_SHORT).show()
+            try {
+                val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/*")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(Intent.createChooser(fallbackIntent, "انتخاب پلیر ویدیو"))
+            } catch (_: Exception) {
+                Toast.makeText(context, "پلیر مناسبی روی گوشی پیدا نشد", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     private fun switchToSecondaryInternalPlayer(
         streamUrl: String,
         playerView: PlayerView,
-        surfaceView: SurfaceView,
+        mpTextureView: TextureView,
         loadingOverlay: View
     ) {
         exoPlayer?.playWhenReady = false
         embedWebView?.visibility = View.GONE
         playerView.visibility = View.GONE
-        surfaceView.visibility = View.VISIBLE
+        mpTextureView.visibility = View.VISIBLE
         mpControlsOverlay?.visibility = View.VISIBLE
         loadingOverlay.visibility = View.GONE
+        liveSubBoxRef?.bringToFront()
         mpControlsOverlay?.bringToFront()
         topBarRef?.bringToFront()
 
@@ -387,8 +463,10 @@ class PlayerActivity : ComponentActivity() {
             capturedOrigin?.let { put("Origin", it) }
         }
 
-        fun prepareOnSurface(holder: SurfaceHolder) {
+        fun prepareOnSurface(st: SurfaceTexture) {
             try {
+                mpSurface?.release()
+                val surf = Surface(st).also { mpSurface = it }
                 val mp = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
@@ -396,7 +474,7 @@ class PlayerActivity : ComponentActivity() {
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .build()
                     )
-                    setDisplay(holder)
+                    setSurface(surf)
                     setDataSource(this@PlayerActivity, Uri.parse(streamUrl), headers)
                     setOnPreparedListener { readyMp ->
                         mpPrepared = true
@@ -407,7 +485,7 @@ class PlayerActivity : ComponentActivity() {
                             val pw = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
                             val ph = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
                             val scale = minOf(pw.toFloat() / vw, ph.toFloat() / vh)
-                            surfaceView.layoutParams = FrameLayout.LayoutParams(
+                            mpTextureView.layoutParams = FrameLayout.LayoutParams(
                                 (vw * scale).toInt(),
                                 (vh * scale).toInt(),
                                 Gravity.CENTER
@@ -434,24 +512,24 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        val holder = surfaceView.holder
-        if (holder.surface != null && holder.surface.isValid) {
-            prepareOnSurface(holder)
+        val existingSt = mpTextureView.surfaceTexture
+        if (mpTextureView.isAvailable && existingSt != null) {
+            prepareOnSurface(existingSt)
         } else {
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(h: SurfaceHolder) {
-                    holder.removeCallback(this)
-                    prepareOnSurface(h)
+            mpTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    prepareOnSurface(st)
                 }
-                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                override fun surfaceDestroyed(h: SurfaceHolder) {}
-            })
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
         }
     }
 
     private fun showPlayerPickerDialog(
         playerView: PlayerView,
-        surfaceView: SurfaceView,
+        mpTextureView: TextureView,
         loadingOverlay: View
     ) {
         val currentUrl = capturedStreamUrl
@@ -460,39 +538,36 @@ class PlayerActivity : ComponentActivity() {
             setBackgroundColor(Color.parseColor("#191C26"))
             setPadding(dp(18), dp(18), dp(18), dp(14))
         }
-        val titleTxt = TextView(this).apply {
+        box.addView(TextView(this).apply {
             text = "انتخاب پلیر پخش"
             setTextColor(Color.WHITE)
             textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.END
             setPadding(0, 0, 0, dp(12))
-        }
-        box.addView(titleTxt)
+        })
 
-        val dialog = AlertDialog.Builder(this)
-            .setView(box)
-            .create()
+        val dialog = AlertDialog.Builder(this).setView(box).create()
 
         val items = listOf(
             "پلیر داخلی ۱ (ExoPlayer)" to 0,
             "پلیر داخلی ۲ (MediaPlayer)" to 1,
-            "پلیر خارجی: MX Player" to 2,
-            "پلیر خارجی: VLC" to 3,
-            "سایر پلیرهای گوشی" to 4
+            "پلیر پیش‌فرض گوشی" to 2,
+            "پلیر خارجی: MX Player" to 3,
+            "پلیر خارجی: VLC" to 4,
+            "سایر پلیرهای گوشی" to 5
         )
         items.forEach { (label, code) ->
-            val rowBg = GradientDrawable().apply {
-                setColor(Color.parseColor("#232735"))
-                cornerRadius = dp(10).toFloat()
-            }
             val row = TextView(this).apply {
                 text = label
                 setTextColor(Color.parseColor("#F5F6FA"))
                 textSize = 14f
                 textDirection = View.TEXT_DIRECTION_RTL
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                background = rowBg
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#232735"))
+                    cornerRadius = dp(10).toFloat()
+                }
                 setPadding(dp(16), dp(13), dp(16), dp(13))
                 setOnClickListener {
                     dialog.dismiss()
@@ -502,51 +577,58 @@ class PlayerActivity : ComponentActivity() {
                                 releaseMediaPlayer()
                                 mpControlsOverlay?.visibility = View.GONE
                                 embedWebView?.visibility = View.GONE
-                                surfaceView.visibility = View.GONE
+                                mpTextureView.visibility = View.GONE
                                 loadingOverlay.visibility = View.GONE
                                 playerView.visibility = View.VISIBLE
                                 exoPlayer?.playWhenReady = true
+                                liveSubBoxRef?.bringToFront()
                                 topBarRef?.bringToFront()
                             } else {
-                                Toast.makeText(this@PlayerActivity, "ویدیو در حال لود شدن است", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@PlayerActivity, "لطفاً چند ثانیه صبر کنید", Toast.LENGTH_SHORT).show()
                             }
                         }
                         1 -> {
                             if (!currentUrl.isNullOrBlank()) {
-                                switchToSecondaryInternalPlayer(currentUrl, playerView, surfaceView, loadingOverlay)
+                                switchToSecondaryInternalPlayer(currentUrl, playerView, mpTextureView, loadingOverlay)
                             } else {
-                                Toast.makeText(this@PlayerActivity, "ویدیو در حال لود شدن است", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@PlayerActivity, "لطفاً چند ثانیه صبر کنید", Toast.LENGTH_SHORT).show()
                             }
                         }
                         2 -> {
                             if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                             } else {
-                                val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) "com.mxtech.videoplayer.pro" else "com.mxtech.videoplayer.ad"
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, pkg)
+                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = null, useChooser = false)
                             }
                         }
                         3 -> {
                             if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                             } else {
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, "org.videolan.vlc")
+                                val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) "com.mxtech.videoplayer.pro" else "com.mxtech.videoplayer.ad"
+                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = pkg, useChooser = false)
                             }
                         }
                         4 -> {
                             if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                             } else {
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, null)
+                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = "org.videolan.vlc", useChooser = false)
+                            }
+                        }
+                        5 -> {
+                            if (currentUrl.isNullOrBlank()) {
+                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
+                            } else {
+                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = null, useChooser = true)
                             }
                         }
                     }
                 }
             }
-            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            box.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
-            }
-            box.addView(row, lp)
+            })
         }
         dialog.show()
         dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
@@ -561,6 +643,7 @@ class PlayerActivity : ComponentActivity() {
 
         val epUrl = intent.getStringExtra("ep_url") ?: return finish()
         val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true)
+        livePersianSubEnabled = subtitlesEnabled
 
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -587,7 +670,8 @@ class PlayerActivity : ComponentActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         root.addView(wv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        val playerView = PlayerView(this).apply {
+        // ExoPlayer با TextureView برای امکان خواندن مستقیم زیرنویس از فریم ویدیو
+        val playerView = (layoutInflater.inflate(R.layout.player_view_texture, root, false) as PlayerView).apply {
             useController = true
             setShowSubtitleButton(true)
             visibility = View.GONE
@@ -595,7 +679,7 @@ class PlayerActivity : ComponentActivity() {
             subtitleView?.setStyle(
                 CaptionStyleCompat(
                     Color.WHITE,
-                    Color.argb(215, 10, 12, 18),
+                    Color.argb(225, 10, 12, 18),
                     Color.TRANSPARENT,
                     CaptionStyleCompat.EDGE_TYPE_OUTLINE,
                     Color.BLACK,
@@ -606,7 +690,8 @@ class PlayerActivity : ComponentActivity() {
         }.also { playerViewRef = it }
         root.addView(playerView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        val surfaceView = SurfaceView(this).apply {
+        // MediaPlayer روی TextureView برای کنترل کامل + زیرنویس زنده فارسی
+        val mpTextureView = TextureView(this).apply {
             visibility = View.GONE
             setOnClickListener {
                 val c = mpControlsOverlay ?: return@setOnClickListener
@@ -617,8 +702,34 @@ class PlayerActivity : ComponentActivity() {
                     scheduleHideMpControls()
                 }
             }
-        }.also { surfaceViewRef = it }
-        root.addView(surfaceView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+        }.also { mpTextureViewRef = it }
+        root.addView(mpTextureView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+
+        // کادر نمایش زیرنویس خودکار فارسی (پوشاننده و خوانا روی زیرنویس انگلیسی)
+        val liveSubBox = TextView(this).apply {
+            text = ""
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            textDirection = View.TEXT_DIRECTION_RTL
+            maxLines = 3
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EB0B0E14"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+        }.also { liveSubBoxRef = it }
+        root.addView(
+            liveSubBox,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                setMargins(dp(24), 0, dp(24), dp(16))
+            }
+        )
 
         val mpOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -626,9 +737,7 @@ class PlayerActivity : ComponentActivity() {
             visibility = View.GONE
             setBackgroundColor(Color.parseColor("#66000000"))
             setPadding(dp(20), dp(14), dp(20), dp(18))
-            setOnClickListener {
-                visibility = View.GONE
-            }
+            setOnClickListener { visibility = View.GONE }
         }.also { mpControlsOverlay = it }
 
         val mpButtonsRow = LinearLayout(this).apply {
@@ -717,36 +826,49 @@ class PlayerActivity : ComponentActivity() {
         mpOverlay.addView(mpSeekRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(mpOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        val loadingOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        // لودینگ تمیز بدون هیچ متن اضافی
+        val loadingOverlay = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#FF0B0E14"))
         }.also { loadingOverlayRef = it }
-        loadingOverlay.addView(ProgressBar(this))
-        loadingOverlay.addView(TextView(this).apply {
-            text = "ویدیو در حال لود شدن است..."
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setPadding(0, dp(16), 0, 0)
-        })
+        loadingOverlay.addView(
+            ProgressBar(this),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        )
         root.addView(loadingOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+        // نوار دکمه‌های بالا با فاصله یکنواخت و اندازه منظم
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
         }.also { topBarRef = it }
-        val dlBtn = makePillButton("⬇ دانلود", "#CC191C26") { triggerDownloadFlow() }
-        val subBtn = makePillButton("زیرنویس فارسی", "#CC191C26") { showSubEngineDialog() }
-        val pickerBtn = makePillButton("پلیرها", "#E6C81047") {
-            showPlayerPickerDialog(playerView, surfaceView, loadingOverlay)
+
+        val pickerBtn = makeUniformTopButton("پلیرها", "#E6C81047") {
+            showPlayerPickerDialog(playerView, mpTextureView, loadingOverlay)
         }
-        topBar.addView(dlBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) })
-        topBar.addView(subBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) })
-        topBar.addView(pickerBtn)
+        val subToggleBtn = makeUniformTopButton("زیرنویس فارسی: روشن", "#E61B7A46") {
+            livePersianSubEnabled = !livePersianSubEnabled
+            updateSubToggleUi()
+        }.also { subToggleBtnRef = it }
+        val dlBtn = makeUniformTopButton("⬇ دانلود", "#CC191C26") {
+            triggerDownloadFlow()
+        }
+
+        fun gapView(): View = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(1))
+        }
+
+        topBar.addView(pickerBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)))
+        topBar.addView(gapView())
+        topBar.addView(subToggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)))
+        topBar.addView(gapView())
+        topBar.addView(dlBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)))
+        updateSubToggleUi()
+
         root.addView(
             topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-                setMargins(dp(16), dp(18), dp(18), 0)
+                setMargins(dp(20), dp(18), dp(20), 0)
             }
         )
 
@@ -794,17 +916,16 @@ class PlayerActivity : ComponentActivity() {
 
                 lifecycleScope.launch {
                     val subUrl = capturedSubtitleUrl
-                    val subResult = if (subtitlesEnabled && !subUrl.isNullOrBlank()) {
+                    val subFile = if (subtitlesEnabled && !subUrl.isNullOrBlank()) {
                         withContext(Dispatchers.IO) {
-                            SubtitleTranslator.translateUrlSync(applicationContext, subUrl, refHeader, SubtitleTranslator.SubEngine.GOOGLE)
+                            SubtitleTranslator.translateUrlSync(applicationContext, subUrl, refHeader)
                         }
                     } else null
 
                     if (isFinishing || isDestroyed) return@launch
                     val itemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
-                    val subFile = subResult?.first
                     if (subFile != null && subFile.exists()) {
-                        currentSubtitleFile = subFile
+                        hasSoftSubtitle = true
                         val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
                             .setMimeType(MimeTypes.TEXT_VTT)
                             .setLanguage("fa")
@@ -817,7 +938,10 @@ class PlayerActivity : ComponentActivity() {
                     player.prepare()
                     player.playWhenReady = true
                     loadingOverlay.visibility = View.GONE
+                    liveSubBoxRef?.bringToFront()
                     topBarRef?.bringToFront()
+                    mainHandler.removeCallbacks(liveOcrRunnable)
+                    mainHandler.postDelayed(liveOcrRunnable, 1000)
                 }
             }
         }
@@ -874,6 +998,19 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        mainHandler.removeCallbacks(liveOcrRunnable)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (streamCaptured.get()) {
+            mainHandler.removeCallbacks(liveOcrRunnable)
+            mainHandler.postDelayed(liveOcrRunnable, 650)
+        }
+    }
+
     private fun releaseMediaPlayer() {
         mpPrepared = false
         mainHandler.removeCallbacks(mpProgressRunnable)
@@ -884,10 +1021,14 @@ class PlayerActivity : ComponentActivity() {
         }
         mediaPlayer?.release()
         mediaPlayer = null
+        mpSurface?.release()
+        mpSurface = null
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        textRecognizer?.close()
+        textRecognizer = null
         exoPlayer?.release()
         releaseMediaPlayer()
         embedWebView?.destroy()

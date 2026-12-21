@@ -203,36 +203,89 @@ object AnimeScraper {
     ): List<AnimeItem> = withContext(Dispatchers.IO) {
         val qTrim = query.trim()
         val qEnc = URLEncoder.encode(qTrim, "UTF-8")
+        val hasFilters = genreName.isNotBlank() || status.isNotBlank() || type.isNotBlank() || orderBy.isNotBlank()
 
-        val params = mutableListOf<String>()
-        if (genreName.isNotBlank()) params.add("genre%5B%5D=${URLEncoder.encode(genreName.lowercase(), "UTF-8")}")
-        if (status.isNotBlank()) params.add("status=$status")
-        if (type.isNotBlank()) params.add("type=$type")
-        if (orderBy.isNotBlank()) params.add("order=$orderBy")
+        if (!hasFilters && qTrim.isBlank()) {
+            return@withContext fetchHomeCatalog().airing
+        }
 
-        val paths = mutableListOf<String>()
-        if (qTrim.isNotBlank()) paths.add("/?s=$qEnc")
-        if (params.isNotEmpty()) paths.add("/anime/?${params.joinToString("&")}")
-        if (paths.isEmpty()) return@withContext fetchHomeCatalog().airing
-
-        val combined = LinkedHashMap<String, AnimeItem>()
-        for (base in liveSources) {
-            for (pat in paths) {
+        // اگر فقط متن جستجو وارد شده بدون فیلتر خاص، در سایت‌ها جستجو کن
+        if (qTrim.isNotBlank() && genreName.isBlank() && status.isBlank() && type.isBlank()) {
+            val found = LinkedHashMap<String, AnimeItem>()
+            for (base in liveSources) {
                 try {
-                    val cards = parseSiteCards(fetchText("$base$pat", "$base/"), base)
-                    if (cards.isNotEmpty()) {
-                        cards.forEach { c ->
-                            val k = c.title.lowercase().replace(Regex("[^a-z0-9]"), "")
-                            if (!combined.containsKey(k)) combined[k] = c
-                        }
-                        if (combined.size >= 8) return@withContext combined.values.toList()
-                        break
+                    val cards = parseSiteCards(fetchText("$base/?s=$qEnc", "$base/"), base)
+                    cards.forEach { c ->
+                        val k = c.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                        if (!found.containsKey(k)) found[k] = c
                     }
+                    if (found.size >= 10) break
                 } catch (_: Exception) {
                 }
             }
+            val list = found.values.toList()
+            return@withContext if (orderBy == "oldest") list.reversed() else list
         }
-        combined.values.toList()
+
+        // ساخت کوئری دقیق قالب Animestream (gogoanimetv.at/anime/?status=...&type=...&order=...&genre[]=...)
+        val statusVal = status.trim().lowercase()
+        val typeVal = type.trim().lowercase()
+        val genreVal = genreName.trim().lowercase()
+        val isOldest = orderBy == "oldest"
+        val effectiveOrder = when {
+            isOldest -> "latest"
+            orderBy.isBlank() -> "update"
+            else -> orderBy.trim().lowercase()
+        }
+
+        val baseParams = mutableListOf<String>()
+        if (genreVal.isNotBlank()) baseParams.add("genre%5B%5D=${URLEncoder.encode(genreVal, "UTF-8")}")
+        baseParams.add("status=${URLEncoder.encode(statusVal, "UTF-8")}")
+        baseParams.add("type=${URLEncoder.encode(typeVal, "UTF-8")}")
+        baseParams.add("order=${URLEncoder.encode(effectiveOrder, "UTF-8")}")
+        val queryStr = baseParams.joinToString("&")
+
+        val primaryBase = liveSources.firstOrNull { it.contains("gogoanimetv", true) } ?: liveSources.first()
+
+        try {
+            val cards = if (isOldest) {
+                // برای قدیمی‌ترین، صفحات انتهایی فهرست جدیدترین‌ها بررسی می‌شود
+                var picked: List<AnimeItem> = emptyList()
+                for (pg in listOf(12, 6, 3, 1)) {
+                    try {
+                        val url = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$pg&$queryStr"
+                        val c = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
+                        if (c.isNotEmpty()) {
+                            picked = c.reversed()
+                            break
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                picked
+            } else {
+                parseSiteCards(fetchText("$primaryBase/anime/?$queryStr", "$primaryBase/"), primaryBase)
+            }
+
+            if (cards.isNotEmpty()) {
+                val filtered = if (qTrim.isNotBlank()) {
+                    cards.filter { it.title.contains(qTrim, ignoreCase = true) }
+                } else cards
+                if (filtered.isNotEmpty()) return@withContext filtered
+            }
+        } catch (_: Exception) {
+        }
+
+        // پشتیبان اگر کاربر هم عنوان نوشته هم فیلتر انتخاب کرده و در صفحه اول فیلتر نبود
+        if (qTrim.isNotBlank()) {
+            try {
+                val cards = parseSiteCards(fetchText("$primaryBase/?s=$qEnc", "$primaryBase/"), primaryBase)
+                if (cards.isNotEmpty()) return@withContext if (isOldest) cards.reversed() else cards
+            } catch (_: Exception) {
+            }
+        }
+
+        emptyList()
     }
 
     private fun extractEpisodesFromSeriesDoc(doc: org.jsoup.nodes.Document, seriesUrl: String): List<EpisodeItem> {
