@@ -126,7 +126,6 @@ fun KuroStreamApp() {
         var showAuthDialog by remember { mutableStateOf(false) }
         var pendingAnime by remember { mutableStateOf<AnimeItem?>(null) }
 
-        var usernameInput by remember { mutableStateOf("") }
         var emailInput by remember { mutableStateOf("") }
         var passInput by remember { mutableStateOf("") }
         var isRegisterMode by remember { mutableStateOf(true) }
@@ -267,16 +266,6 @@ fun KuroStreamApp() {
                     },
                     text = {
                         Column {
-                            if (isRegisterMode) {
-                                OutlinedTextField(
-                                    value = usernameInput,
-                                    onValueChange = { usernameInput = it },
-                                    label = { Text("نام کاربری") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Spacer(Modifier.height(8.dp))
-                            }
                             OutlinedTextField(
                                 value = emailInput,
                                 onValueChange = { emailInput = it },
@@ -305,11 +294,6 @@ fun KuroStreamApp() {
                             enabled = !authLoading,
                             onClick = {
                                 val em = emailInput.trim()
-                                val un = usernameInput.trim()
-                                if (isRegisterMode && un.length < 2) {
-                                    authMsg = "نام کاربری باید حداقل ۲ کاراکتر باشد"
-                                    return@Button
-                                }
                                 if (!em.contains("@") || !em.contains(".")) {
                                     authMsg = "لطفاً یک ایمیل معتبر وارد کنید"
                                     return@Button
@@ -323,7 +307,7 @@ fun KuroStreamApp() {
                                     authMsg = null
                                     try {
                                         val (tok, prof) = if (isRegisterMode) {
-                                            AuthApi.register(un, em, passInput)
+                                            AuthApi.register(em, passInput)
                                         } else {
                                             AuthApi.login(em, passInput)
                                         }
@@ -332,7 +316,7 @@ fun KuroStreamApp() {
                                         userProfile = prof
                                         showAuthDialog = false
                                         refreshCloudLibrary(tok)
-                                        Toast.makeText(ctx, "خوش آمدید ${prof.username}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(ctx, "خوش آمدید", Toast.LENGTH_SHORT).show()
                                         val target = pendingAnime
                                         pendingAnime = null
                                         if (target != null) openAnime(target)
@@ -643,7 +627,7 @@ fun KuroStreamApp() {
                                     Icon(Icons.Default.Person, contentDescription = null, tint = Color.White, modifier = Modifier.size(44.dp))
                                 }
                                 Spacer(Modifier.height(10.dp))
-                                Text(userProfile?.username ?: "کاربر مهمان", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp)
+                                Text(userProfile?.email?.substringBefore("@") ?: "کاربر مهمان", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp)
                                 Text(userProfile?.email ?: "برای تماشا وارد حساب شوید", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
                                 Spacer(Modifier.height(16.dp))
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {

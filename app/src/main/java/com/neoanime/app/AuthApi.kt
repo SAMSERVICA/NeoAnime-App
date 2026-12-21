@@ -3,11 +3,14 @@ package com.neoanime.app
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
-data class UserProfile(val username: String, val email: String, val isVip: Boolean)
+data class UserProfile(val email: String, val isVip: Boolean)
 data class HistoryItem(val url: String, val title: String, val poster: String, val episodeNum: String)
 data class UserLibrary(val favorites: List<AnimeItem>, val history: List<HistoryItem>)
 
@@ -16,6 +19,13 @@ class UnauthorizedException(msg: String) : Exception(msg)
 object AuthApi {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+    private val authHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private fun postJson(path: String, payload: JSONObject, token: String? = null): JSONObject {
         val url = "${RemoteConfig.panelBaseUrl()}$path"
         val builder = Request.Builder()
@@ -23,12 +33,17 @@ object AuthApi {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .header("User-Agent", AnimeScraper.UA)
         if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
-        AnimeScraper.http.newCall(builder.build()).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-            if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "ایمیل یا رمز عبور اشتباه است"))
-            if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
-            return obj
+
+        try {
+            authHttp.newCall(builder.build()).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "ایمیل یا رمز عبور اشتباه است"))
+                if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
+                return obj
+            }
+        } catch (_: SocketTimeoutException) {
+            throw Exception("پاسخ سرور زمان‌بر شد (Timeout). لطفاً اتصال اینترنت یا وضعیت سرور را بررسی کنید.")
         }
     }
 
@@ -39,23 +54,24 @@ object AuthApi {
             .header("Authorization", "Bearer $token")
             .header("User-Agent", AnimeScraper.UA)
             .build()
-        AnimeScraper.http.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string() ?: "{}"
-            val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-            if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "نشست کاربری منقضی شده است"))
-            if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
-            return obj
+        try {
+            authHttp.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                if (resp.code == 401) throw UnauthorizedException(obj.optString("detail", "نشست کاربری منقضی شده است"))
+                if (!resp.isSuccessful) throw Exception(obj.optString("detail", "خطای سرور (${resp.code})"))
+                return obj
+            }
+        } catch (_: SocketTimeoutException) {
+            throw Exception("پاسخ سرور زمان‌بر شد (Timeout).")
         }
     }
 
-    private fun parseUser(u: JSONObject): UserProfile {
-        val em = u.getString("email")
-        val un = u.optString("username", "").ifBlank { em.substringBefore("@") }
-        return UserProfile(un, em, u.optBoolean("is_vip", false))
-    }
+    private fun parseUser(u: JSONObject): UserProfile =
+        UserProfile(u.getString("email"), u.optBoolean("is_vip", false))
 
-    suspend fun register(username: String, email: String, password: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("username", username.trim()).put("email", email.trim()).put("password", password)
+    suspend fun register(email: String, password: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("email", email.trim()).put("password", password)
         val res = postJson("/api/auth/register", body)
         res.getString("token") to parseUser(res.getJSONObject("user"))
     }

@@ -19,7 +19,9 @@ import android.view.View
 import android.webkit.*
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
@@ -38,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PlayerActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaPlayer: MediaPlayer? = null
-    private var snifferWebView: WebView? = null
+    private var embedWebView: WebView? = null
     private val streamCaptured = AtomicBoolean(false)
 
     @Volatile
@@ -49,6 +51,10 @@ class PlayerActivity : ComponentActivity() {
     private var capturedSubtitleUrl: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val adDomains = listOf(
+        "doubleclick", "popads", "adsterra", "exoclick", "mgid",
+        "google-analytics", "histats", "googlesyndication", "popcash", "propellerads"
+    )
 
     private fun isPackageInstalled(packageName: String): Boolean = try {
         packageManager.getPackageInfo(packageName, 0)
@@ -94,6 +100,7 @@ class PlayerActivity : ComponentActivity() {
         loadingOverlay: View
     ) {
         exoPlayer?.playWhenReady = false
+        embedWebView?.visibility = View.GONE
         playerView.visibility = View.GONE
         surfaceView.visibility = View.VISIBLE
         loadingOverlay.visibility = View.GONE
@@ -118,7 +125,7 @@ class PlayerActivity : ComponentActivity() {
                     setDataSource(this@PlayerActivity, Uri.parse(streamUrl), headers)
                     setOnPreparedListener { it.start() }
                     setOnErrorListener { _, _, _ ->
-                        Toast.makeText(this@PlayerActivity, "پلیر داخلی ۲ نتوانست این استریم را باز کند", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@PlayerActivity, "پلیر داخلی ۲ نتوانست این ویدیو را پخش کند", Toast.LENGTH_SHORT).show()
                         true
                     }
                     prepareAsync()
@@ -165,24 +172,25 @@ class PlayerActivity : ComponentActivity() {
                     0 -> {
                         if (!currentUrl.isNullOrBlank()) {
                             releaseMediaPlayer()
+                            embedWebView?.visibility = View.GONE
                             surfaceView.visibility = View.GONE
                             loadingOverlay.visibility = View.GONE
                             playerView.visibility = View.VISIBLE
                             exoPlayer?.playWhenReady = true
                         } else {
-                            Toast.makeText(this, "هنوز استریم مستقیم آماده نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو در حال لود شدن است، کمی صبر کنید", Toast.LENGTH_SHORT).show()
                         }
                     }
                     1 -> {
                         if (!currentUrl.isNullOrBlank()) {
                             switchToSecondaryInternalPlayer(currentUrl, playerView, surfaceView, loadingOverlay)
                         } else {
-                            Toast.makeText(this, "هنوز استریم مستقیم آماده نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو در حال لود شدن است، کمی صبر کنید", Toast.LENGTH_SHORT).show()
                         }
                     }
                     2 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
                         } else {
                             val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) {
                                 "com.mxtech.videoplayer.pro"
@@ -194,14 +202,14 @@ class PlayerActivity : ComponentActivity() {
                     }
                     3 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
                         } else {
                             openInExternalPlayer(this, currentUrl, "org.videolan.vlc")
                         }
                     }
                     4 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "لینک استریم هنوز استخراج نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
                         } else {
                             openInExternalPlayer(this, currentUrl, null)
                         }
@@ -227,9 +235,9 @@ class PlayerActivity : ComponentActivity() {
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        val sniffer = WebView(this).apply {
-            alpha = 0.01f
-            visibility = View.VISIBLE
+        // پلیر پس‌زمینه تمام‌صفحه (پشت لودینگ) تا پلیرهای جاوااسکریپتی واقعاً اجرا شوند
+        val wv = WebView(this).apply {
+            setBackgroundColor(Color.BLACK)
             webChromeClient = WebChromeClient()
             settings.apply {
                 javaScriptEnabled = true
@@ -238,8 +246,11 @@ class PlayerActivity : ComponentActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 userAgentString = AnimeScraper.UA
             }
-        }.also { snifferWebView = it }
-        root.addView(sniffer, FrameLayout.LayoutParams(1, 1))
+        }.also { embedWebView = it }
+        root.addView(
+            wv,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
 
         val playerView = PlayerView(this).apply {
             useController = true
@@ -257,14 +268,20 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
-        val loadingOverlay = FrameLayout(this).apply {
+        val loadingOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#FF0B0E14"))
         }
         val spinner = ProgressBar(this)
-        loadingOverlay.addView(
-            spinner,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
-        )
+        val loadingTxt = TextView(this).apply {
+            text = "ویدیو در حال لود شدن است..."
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(0, 20, 0, 0)
+        }
+        loadingOverlay.addView(spinner)
+        loadingOverlay.addView(loadingTxt)
         root.addView(
             loadingOverlay,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
@@ -291,10 +308,8 @@ class PlayerActivity : ComponentActivity() {
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                snifferWebView?.stopLoading()
-                snifferWebView?.destroy()
-                snifferWebView = null
-
+                embedWebView?.stopLoading()
+                embedWebView?.visibility = View.GONE
                 playerView.visibility = View.VISIBLE
 
                 val safeHeaders = HashMap<String, String>()
@@ -338,22 +353,25 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        sniffer.webViewClient = object : WebViewClient() {
+        wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val u = request?.url?.toString() ?: return true
+                val u = request?.url?.toString() ?: return false
                 val low = u.lowercase()
-                if (low.contains(".m3u8") || low.contains(".mp4")) {
+                // فقط تبلیغات و پاپ‌آپ‌ها را بلاک کن، ریدایرکت‌های خود پلیر ویدیو را اجازه بده
+                if (adDomains.any { low.contains(it) }) return true
+                if ((low.contains(".m3u8") || low.contains(".mp4")) && !low.contains(".ts")) {
                     if (streamCaptured.compareAndSet(false, true)) {
                         startNativePlayback(u, request.requestHeaders ?: emptyMap())
+                        return true
                     }
                 }
-                return true
+                return false
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val u = request?.url?.toString() ?: return null
                 val low = u.lowercase()
-                if (listOf("doubleclick", "popads", "adsterra", "exoclick", "mgid", "google-analytics", "histats").any { low.contains(it) }) {
+                if (adDomains.any { low.contains(it) }) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if ((low.contains(".vtt") || low.contains(".srt")) && capturedSubtitleUrl == null) {
@@ -367,8 +385,9 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                // فقط کادر ویدیو باقی بماند و همه منوها و تبلیغات سایت حذف شوند
                 view?.evaluateJavascript(
-                    "(function(){try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid');if(b)b.click();}catch(e){}})();",
+                    "(function(){var s=document.createElement('style');s.innerHTML='header,footer,nav,aside,.sidebar,.ads,[class*=banner],[class*=popup]{display:none!important;}body{background:#000!important;margin:0!important;}';document.head.appendChild(s);try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid');if(b)b.click();}catch(e){}})();",
                     null
                 )
             }
@@ -381,14 +400,14 @@ class PlayerActivity : ComponentActivity() {
                 startNativePlayback(directHint, mapOf("Referer" to ref))
                 return@launch
             }
-            sniffer.loadUrl(embedUrl, mapOf("Referer" to ref))
+            wv.loadUrl(embedUrl, mapOf("Referer" to ref))
 
+            // اگر سرور لینک مستقیم نداد (مثلاً پخش رمزنگاری‌شده)، پس از ۸ ثانیه کادر تمیز ویدیو را نشان بده
             mainHandler.postDelayed({
                 if (!streamCaptured.get() && !isFinishing && !isDestroyed) {
-                    spinner.visibility = View.GONE
-                    showPlayerPickerDialog(playerView, surfaceView, loadingOverlay)
+                    loadingOverlay.visibility = View.GONE
                 }
-            }, 9000)
+            }, 8000)
         }
     }
 
@@ -405,7 +424,7 @@ class PlayerActivity : ComponentActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         exoPlayer?.release()
         releaseMediaPlayer()
-        snifferWebView?.destroy()
+        embedWebView?.destroy()
         super.onDestroy()
     }
 }

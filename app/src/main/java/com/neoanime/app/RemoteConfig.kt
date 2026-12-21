@@ -31,6 +31,11 @@ object RemoteConfig {
     private const val ENC_CRYPTO_KEY = "S3Vyb1N0cmVhbS1FbmMtOTk="
 
     private val defaultSources = listOf(
+        "https://gogoanimetv.at",
+        "https://gogoanime.forum",
+        "https://gogoanime4.org",
+        "https://9anime.mov",
+        "https://9animetv.asia",
         "https://gogoanime.by",
         "https://9anime.or.at",
         "https://aniwaves.org"
@@ -91,10 +96,10 @@ object RemoteConfig {
                     if (u.startsWith("http")) sources.add(u)
                 }
             }
-            val finalSources = if (sources.isEmpty()) defaultSources else sources
-            AnimeScraper.updateSources(finalSources)
+            val merged = (sources + defaultSources).distinct()
+            AnimeScraper.updateSources(merged)
             LiveConfig(
-                sources = finalSources,
+                sources = merged,
                 subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
                 vipEnabled = obj.optBoolean("vip_enabled", false),
                 maintenanceMode = obj.optBoolean("maintenance_mode", false),

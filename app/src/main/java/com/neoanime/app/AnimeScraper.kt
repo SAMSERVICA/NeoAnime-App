@@ -52,6 +52,11 @@ object AnimeScraper {
 
     @Volatile
     private var liveSources: List<String> = listOf(
+        "https://gogoanimetv.at",
+        "https://gogoanime.forum",
+        "https://gogoanime4.org",
+        "https://9anime.mov",
+        "https://9animetv.asia",
         "https://gogoanime.by",
         "https://9anime.or.at",
         "https://aniwaves.org"
@@ -71,6 +76,20 @@ object AnimeScraper {
         }
     }
 
+    private fun cleanTitleText(raw: String): String {
+        var t = raw.replace(Regex("\\s+"), " ").trim()
+        t = t.replace(Regex("\\s*Episode\\s+\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
+        // حذف تکرار عنوان در صورتی که سایت دو بار پشت سر هم نوشته باشد
+        val words = t.split(" ")
+        if (words.size >= 4 && words.size % 2 == 0) {
+            val half = words.size / 2
+            val firstHalf = words.take(half).joinToString(" ")
+            val secondHalf = words.drop(half).joinToString(" ")
+            if (firstHalf.equals(secondHalf, ignoreCase = true)) t = firstHalf
+        }
+        return t
+    }
+
     private fun parseSiteCards(html: String, baseUrl: String): List<AnimeItem> {
         val doc = Jsoup.parse(html, baseUrl)
         val root = doc.selectFirst(".listupd, .postbody .listupd, .film_list-wrap, .ani.items, main, #content") ?: doc
@@ -79,13 +98,24 @@ object AnimeScraper {
         val result = ArrayList<AnimeItem>()
         for (card in cards) {
             val img = card.selectFirst("img") ?: continue
-            val titleEl = card.selectFirst("a.d-title, .film-name a, .name a, .tt, .film-name, .name, .title, h2 a, h3 a")
-            val a = (if (titleEl != null && titleEl.tagName() == "a") titleEl else null) ?: card.selectFirst("a[href]") ?: continue
+            val a = card.selectFirst("a[href]") ?: continue
             val href = a.absUrl("href").trim()
             if (!href.startsWith("http") || seen.contains(href)) continue
-            if (listOf("/genre", "/filter", "/page/", "/az-list", "/schedule").any { href.lowercase().contains(it) }) continue
-            val title = (titleEl?.text() ?: img.attr("alt")).replace(Regex("\\s+"), " ").trim()
+            if (listOf("/genre", "/filter", "/page/", "/az-list", "/schedule", "/contact").any { href.lowercase().contains(it) }) continue
+
+            val rawTitle = listOf(
+                card.selectFirst("h2")?.text(),
+                card.selectFirst("h3")?.text(),
+                card.selectFirst(".film-name a")?.text(),
+                card.selectFirst(".name a")?.text(),
+                card.selectFirst("a.d-title")?.text(),
+                img.attr("alt"),
+                a.attr("title")
+            ).firstOrNull { !it.isNullOrBlank() && it.trim().length >= 2 } ?: continue
+
+            val title = cleanTitleText(rawTitle)
             if (title.length < 2) continue
+
             val poster = listOf(img.absUrl("data-src"), img.absUrl("data-lazy-src"), img.absUrl("src"))
                 .firstOrNull { it.startsWith("http") && !it.startsWith("data:") } ?: continue
             val epBadge = card.selectFirst(".epx, .tick-eps, .ep")?.text()?.trim() ?: ""
@@ -135,7 +165,7 @@ object AnimeScraper {
             if (list.isNotEmpty()) return@withContext HomeCatalog(list, list.reversed(), list)
         } catch (_: Exception) {
         }
-        throw Exception("اتصال به سرورهای انیمه برقرار نشد. اینترنت یا لیست سایت‌ها را در پنل بررسی کنید.")
+        throw Exception("اتصال به سرورهای انیمه برقرار نشد. اینترنت یا لیست سایت‌ها را بررسی کنید.")
     }
 
     suspend fun searchAdvanced(
@@ -178,27 +208,30 @@ object AnimeScraper {
     }
 
     private fun extractEpisodesFromDoc(doc: org.jsoup.nodes.Document, baseUrl: String): List<EpisodeItem> {
+        // حذف سایدبار و فوتر تا هرگز لینک انیمه‌های دیگر وارد لیست قسمت‌ها نشود
+        val cleanDoc = doc.clone()
+        cleanDoc.select("aside, #sidebar, .sidebar, footer, header, nav, .related, .recommended").remove()
+
         val strictContainers = listOf(
             ".eplister ul li a",
             ".episodelist ul li a",
             "#episode_related li a",
             ".ep-list a",
             "#episodes a",
-            "ul.episodes li a",
-            ".eplister a[href]"
+            "ul.episodes li a"
         )
         val byNumber = LinkedHashMap<String, EpisodeItem>()
         for (sel in strictContainers) {
-            val els = doc.select(sel)
+            val els = cleanDoc.select(sel)
             if (els.isEmpty()) continue
             for (a in els) {
                 val epUrl = a.absUrl("href").trim()
                 if (!epUrl.startsWith("http")) continue
                 val numRaw = a.selectFirst(".epl-num, .num, .ep-num")?.text()?.trim() ?: a.text().trim()
                 val numMatch = Regex("\\d+(?:\\.\\d+)?").find(numRaw)?.value ?: continue
-                val norm = numMatch.toFloatOrNull()?.let { f ->
-                    if (f == f.toInt().toFloat()) f.toInt().toString() else f.toString()
-                } ?: numMatch
+                val numVal = numMatch.toFloatOrNull() ?: continue
+                if (numVal <= 0f || numVal > 2000f) continue
+                val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
                 if (!byNumber.containsKey(norm)) {
                     byNumber[norm] = EpisodeItem(epUrl, norm, "")
                 }
@@ -206,19 +239,28 @@ object AnimeScraper {
             if (byNumber.isNotEmpty()) break
         }
 
+        // اگر AJAX لازم بود، فقط در صورتی قبول کن که پاسخ یک تکه HTML باشد (نه صفحه کامل ریدایرکت‌شده)
         if (byNumber.size <= 1) {
-            val dataId = doc.selectFirst("[data-id]")?.attr("data-id")
-                ?: Regex("(?:anime_id|movie_id|data-id)\\s*[:=]\\s*['\"]?(\\d+)['\"]?").find(doc.html())?.groupValues?.get(1)
+            val dataId = cleanDoc.selectFirst("[data-id]")?.attr("data-id")
             if (!dataId.isNullOrBlank()) {
                 val origin = Regex("^https?://[^/]+").find(baseUrl)?.value ?: ""
-                for (ajaxUrl in listOf("$origin/wp-admin/admin-ajax.php?action=episode_list&id=$dataId", "$origin/ajax/episode/list/$dataId")) {
+                for (ajaxUrl in listOf("$origin/ajax/episode/list/$dataId", "$origin/ajax/v2/episode/list/$dataId")) {
                     try {
-                        val aDoc = Jsoup.parse(fetchText(ajaxUrl, baseUrl), baseUrl)
+                        val raw = fetchText(ajaxUrl, baseUrl)
+                        if (raw.contains("<!DOCTYPE", ignoreCase = true) || raw.contains("<html", ignoreCase = true)) continue
+                        val htmlPart = if (raw.trim().startsWith("{")) {
+                            JSONObject(raw).optString("html", "")
+                        } else raw
+                        if (htmlPart.isBlank()) continue
+                        val aDoc = Jsoup.parse(htmlPart, baseUrl)
                         for (a in aDoc.select("a[href]")) {
                             val epUrl = a.absUrl("href").trim()
                             if (!epUrl.startsWith("http")) continue
-                            val numMatch = Regex("\\d+(?:\\.\\d+)?").find(a.text())?.value ?: continue
-                            val norm = numMatch.toFloatOrNull()?.let { f -> if (f == f.toInt().toFloat()) f.toInt().toString() else f.toString() } ?: numMatch
+                            val numStr = a.attr("data-number").ifBlank { a.text() }
+                            val numMatch = Regex("\\d+(?:\\.\\d+)?").find(numStr)?.value ?: continue
+                            val numVal = numMatch.toFloatOrNull() ?: continue
+                            if (numVal <= 0f || numVal > 2000f) continue
+                            val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
                             if (!byNumber.containsKey(norm)) byNumber[norm] = EpisodeItem(epUrl, norm, "")
                         }
                         if (byNumber.size > 1) break
@@ -273,7 +315,7 @@ object AnimeScraper {
         }
         AnimeDetail(
             url = targetUrl,
-            title = item.title,
+            title = cleanTitleText(item.title),
             poster = item.poster,
             description = desc.ifBlank { "برای تماشا روی شماره قسمت مورد نظر بزنید." },
             score = item.score,
