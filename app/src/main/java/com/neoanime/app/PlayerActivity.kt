@@ -27,6 +27,8 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -48,13 +50,23 @@ class PlayerActivity : ComponentActivity() {
     @Volatile
     private var capturedReferer: String? = null
     @Volatile
+    private var capturedOrigin: String? = null
+    @Volatile
     private var capturedSubtitleUrl: String? = null
+    @Volatile
+    private var currentEmbedUrl: String? = null
+    @Volatile
+    private var currentEpRef: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val adDomains = listOf(
         "doubleclick", "popads", "adsterra", "exoclick", "mgid",
-        "google-analytics", "histats", "googlesyndication", "popcash", "propellerads"
+        "google-analytics", "histats", "googlesyndication", "popcash", "propellerads", "adskeeper"
     )
+
+    private fun extractOrigin(url: String): String {
+        return Regex("^https?://[^/]+").find(url)?.value ?: ""
+    }
 
     private fun isPackageInstalled(packageName: String): Boolean = try {
         packageManager.getPackageInfo(packageName, 0)
@@ -69,7 +81,8 @@ class PlayerActivity : ComponentActivity() {
             setDataAndType(uri, "video/*")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("title", intent.getStringExtra("title") ?: "Anime")
-            capturedReferer?.let { ref ->
+            val ref = capturedReferer ?: currentEmbedUrl ?: ""
+            if (ref.isNotBlank()) {
                 putExtra("headers", arrayOf("Referer", ref, "User-Agent", AnimeScraper.UA))
             }
         }
@@ -93,6 +106,22 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun switchToWebFallback(playerView: PlayerView, surfaceView: SurfaceView, loadingOverlay: View) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            exoPlayer?.playWhenReady = false
+            releaseMediaPlayer()
+            playerView.visibility = View.GONE
+            surfaceView.visibility = View.GONE
+            loadingOverlay.visibility = View.GONE
+            embedWebView?.visibility = View.VISIBLE
+            val emb = currentEmbedUrl
+            if (!emb.isNullOrBlank() && embedWebView?.url.isNullOrBlank()) {
+                embedWebView?.loadUrl(emb, mapOf("Referer" to (currentEpRef ?: emb)))
+            }
+        }
+    }
+
     private fun switchToSecondaryInternalPlayer(
         streamUrl: String,
         playerView: PlayerView,
@@ -110,6 +139,7 @@ class PlayerActivity : ComponentActivity() {
         val headers = HashMap<String, String>().apply {
             put("User-Agent", AnimeScraper.UA)
             capturedReferer?.let { put("Referer", it) }
+            capturedOrigin?.let { put("Origin", it) }
         }
 
         fun prepareOnSurface(holder: SurfaceHolder) {
@@ -160,6 +190,7 @@ class PlayerActivity : ComponentActivity() {
         val options = arrayOf(
             "پلیر داخلی ۱ (ExoPlayer)",
             "پلیر داخلی ۲ (MediaPlayer)",
+            "پلیر داخلی ۳ (پخش مستقیم بدون تبلیغ)",
             "MX Player",
             "VLC",
             "سایر پلیرهای گوشی"
@@ -178,19 +209,22 @@ class PlayerActivity : ComponentActivity() {
                             playerView.visibility = View.VISIBLE
                             exoPlayer?.playWhenReady = true
                         } else {
-                            Toast.makeText(this, "ویدیو در حال لود شدن است، کمی صبر کنید", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو در حال لود شدن است", Toast.LENGTH_SHORT).show()
                         }
                     }
                     1 -> {
                         if (!currentUrl.isNullOrBlank()) {
                             switchToSecondaryInternalPlayer(currentUrl, playerView, surfaceView, loadingOverlay)
                         } else {
-                            Toast.makeText(this, "ویدیو در حال لود شدن است، کمی صبر کنید", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "ویدیو در حال لود شدن است", Toast.LENGTH_SHORT).show()
                         }
                     }
                     2 -> {
+                        switchToWebFallback(playerView, surfaceView, loadingOverlay)
+                    }
+                    3 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
                             val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) {
                                 "com.mxtech.videoplayer.pro"
@@ -200,16 +234,16 @@ class PlayerActivity : ComponentActivity() {
                             openInExternalPlayer(this, currentUrl, pkg)
                         }
                     }
-                    3 -> {
+                    4 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
                             openInExternalPlayer(this, currentUrl, "org.videolan.vlc")
                         }
                     }
-                    4 -> {
+                    5 -> {
                         if (currentUrl.isNullOrBlank()) {
-                            Toast.makeText(this, "ویدیو هنوز آماده نشده است", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "لینک مستقیم این ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
                         } else {
                             openInExternalPlayer(this, currentUrl, null)
                         }
@@ -225,7 +259,7 @@ class PlayerActivity : ComponentActivity() {
 
         val epUrl = intent.getStringExtra("ep_url") ?: return finish()
         val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true)
-        capturedReferer = epUrl
+        currentEpRef = epUrl
 
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -235,7 +269,6 @@ class PlayerActivity : ComponentActivity() {
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        // پلیر پس‌زمینه تمام‌صفحه (پشت لودینگ) تا پلیرهای جاوااسکریپتی واقعاً اجرا شوند
         val wv = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             webChromeClient = WebChromeClient()
@@ -247,6 +280,8 @@ class PlayerActivity : ComponentActivity() {
                 userAgentString = AnimeScraper.UA
             }
         }.also { embedWebView = it }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         root.addView(
             wv,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
@@ -302,19 +337,28 @@ class PlayerActivity : ComponentActivity() {
 
         setContentView(root)
 
-        fun startNativePlayback(streamUrl: String, headers: Map<String, String>) {
+        fun startNativePlayback(streamUrl: String, reqHeaders: Map<String, String>) {
+            // خواندن کیس‌اینسنسیتیو هدرها + fallback به دامنه واقعی iframe (مثل https://my.1anime.site)
+            val iframeOrigin = extractOrigin(currentEmbedUrl ?: epUrl)
+            val refHeader = reqHeaders.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value
+                ?: (if (iframeOrigin.isNotBlank()) "$iframeOrigin/" else epUrl)
+            val origHeader = reqHeaders.entries.firstOrNull { it.key.equals("origin", ignoreCase = true) }?.value
+                ?: iframeOrigin
+            val cookieHeader = try { CookieManager.getInstance().getCookie(streamUrl) } catch (_: Exception) { null }
+
             capturedStreamUrl = streamUrl
-            headers["Referer"]?.let { capturedReferer = it }
+            capturedReferer = refHeader
+            capturedOrigin = origHeader
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                embedWebView?.stopLoading()
                 embedWebView?.visibility = View.GONE
                 playerView.visibility = View.VISIBLE
 
                 val safeHeaders = HashMap<String, String>()
-                headers["Referer"]?.let { safeHeaders["Referer"] = it }
-                headers["Origin"]?.let { safeHeaders["Origin"] = it }
+                if (refHeader.isNotBlank()) safeHeaders["Referer"] = refHeader
+                if (origHeader.isNotBlank()) safeHeaders["Origin"] = origHeader
+                if (!cookieHeader.isNullOrBlank()) safeHeaders["Cookie"] = cookieHeader
 
                 val dsFactory = DefaultHttpDataSource.Factory()
                     .setUserAgent(AnimeScraper.UA)
@@ -327,11 +371,18 @@ class PlayerActivity : ComponentActivity() {
                     .also { exoPlayer = it }
                 playerView.player = player
 
+                // اگر ExoPlayer خطای 403 یا کدک گرفت، خودکار روی پلیر داخلی ۳ (iframe تمیز) سوییچ کن تا صفحه سیاه نماند
+                player.addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        switchToWebFallback(playerView, surfaceView, loadingOverlay)
+                    }
+                })
+
                 lifecycleScope.launch {
                     val subUrl = capturedSubtitleUrl
                     val subFile = if (subtitlesEnabled && !subUrl.isNullOrBlank()) {
                         withContext(Dispatchers.IO) {
-                            SubtitleTranslator.translateUrlSync(applicationContext, subUrl, safeHeaders["Referer"] ?: epUrl)
+                            SubtitleTranslator.translateUrlSync(applicationContext, subUrl, refHeader)
                         }
                     } else null
 
@@ -357,7 +408,6 @@ class PlayerActivity : ComponentActivity() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val u = request?.url?.toString() ?: return false
                 val low = u.lowercase()
-                // فقط تبلیغات و پاپ‌آپ‌ها را بلاک کن، ریدایرکت‌های خود پلیر ویدیو را اجازه بده
                 if (adDomains.any { low.contains(it) }) return true
                 if ((low.contains(".m3u8") || low.contains(".mp4")) && !low.contains(".ts")) {
                     if (streamCaptured.compareAndSet(false, true)) {
@@ -385,7 +435,6 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                // فقط کادر ویدیو باقی بماند و همه منوها و تبلیغات سایت حذف شوند
                 view?.evaluateJavascript(
                     "(function(){var s=document.createElement('style');s.innerHTML='header,footer,nav,aside,.sidebar,.ads,[class*=banner],[class*=popup]{display:none!important;}body{background:#000!important;margin:0!important;}';document.head.appendChild(s);try{var b=document.querySelector('video,.play-btn,.jw-icon-display,.plyr__control--overlaid');if(b)b.click();}catch(e){}})();",
                     null
@@ -395,6 +444,7 @@ class PlayerActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val (directHint, embedUrl, ref) = AnimeScraper.getEmbedAndDirectHints(epUrl)
+            currentEmbedUrl = embedUrl
             capturedReferer = ref
             if (!directHint.isNullOrBlank() && streamCaptured.compareAndSet(false, true)) {
                 startNativePlayback(directHint, mapOf("Referer" to ref))
@@ -402,12 +452,11 @@ class PlayerActivity : ComponentActivity() {
             }
             wv.loadUrl(embedUrl, mapOf("Referer" to ref))
 
-            // اگر سرور لینک مستقیم نداد (مثلاً پخش رمزنگاری‌شده)، پس از ۸ ثانیه کادر تمیز ویدیو را نشان بده
             mainHandler.postDelayed({
                 if (!streamCaptured.get() && !isFinishing && !isDestroyed) {
                     loadingOverlay.visibility = View.GONE
                 }
-            }, 8000)
+            }, 6500)
         }
     }
 

@@ -2,11 +2,8 @@ package com.neoanime.app
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -42,7 +39,6 @@ data class HomeCatalog(
 
 object AnimeScraper {
     const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -53,13 +49,7 @@ object AnimeScraper {
     @Volatile
     private var liveSources: List<String> = listOf(
         "https://gogoanimetv.at",
-        "https://gogoanime.forum",
-        "https://gogoanime4.org",
-        "https://9anime.mov",
-        "https://9animetv.asia",
-        "https://gogoanime.by",
-        "https://9anime.or.at",
-        "https://aniwaves.org"
+        "https://gogoanime.by"
     )
 
     fun updateSources(newSources: List<String>) {
@@ -79,7 +69,6 @@ object AnimeScraper {
     private fun cleanTitleText(raw: String): String {
         var t = raw.replace(Regex("\\s+"), " ").trim()
         t = t.replace(Regex("\\s*Episode\\s+\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
-        // حذف تکرار عنوان در صورتی که سایت دو بار پشت سر هم نوشته باشد
         val words = t.split(" ")
         if (words.size >= 4 && words.size % 2 == 0) {
             val half = words.size / 2
@@ -90,27 +79,44 @@ object AnimeScraper {
         return t
     }
 
+    // تبدیل قطعی لینک قسمت (مثلاً /kill-blue-episode-12/) به صفحه اصلی سریال (/anime/kill-blue/)
+    private fun toSeriesUrl(rawUrl: String): String {
+        val m = Regex("^(https?://[^/]+)/([^/]+)-episode-\\d+(?:\\.\\d+)?/?.*$", RegexOption.IGNORE_CASE).find(rawUrl.trim())
+        if (m != null) {
+            val origin = m.groupValues[1]
+            val slug = m.groupValues[2].trimEnd('-')
+            return "$origin/anime/$slug/"
+        }
+        return rawUrl.trim()
+    }
+
+    private fun extractSeriesSlug(seriesUrl: String): String? {
+        val m = Regex("/anime/([^/?#]+)", RegexOption.IGNORE_CASE).find(seriesUrl)
+        return m?.groupValues?.get(1)?.trimEnd('/')?.lowercase()
+    }
+
     private fun parseSiteCards(html: String, baseUrl: String): List<AnimeItem> {
         val doc = Jsoup.parse(html, baseUrl)
-        val root = doc.selectFirst(".listupd, .postbody .listupd, .film_list-wrap, .ani.items, main, #content") ?: doc
-        val cards = root.select("article.bs, .flw-item, .film_list-wrap .item, .ani.items .item, .items li")
+        val root = doc.selectFirst(".listupd, .postbody .listupd, main, #content") ?: doc
+        val cards = root.select("article.bs, .bsx, .flw-item")
         val seen = HashSet<String>()
         val result = ArrayList<AnimeItem>()
         for (card in cards) {
             val img = card.selectFirst("img") ?: continue
             val a = card.selectFirst("a[href]") ?: continue
-            val href = a.absUrl("href").trim()
-            if (!href.startsWith("http") || seen.contains(href)) continue
-            if (listOf("/genre", "/filter", "/page/", "/az-list", "/schedule", "/contact").any { href.lowercase().contains(it) }) continue
+            val rawHref = a.absUrl("href").trim()
+            if (!rawHref.startsWith("http")) continue
+            if (listOf("/genre", "/filter", "/page/", "/az-list", "/schedule", "/bookmark", "/random").any { rawHref.lowercase().contains(it) }) continue
+
+            val seriesHref = toSeriesUrl(rawHref)
+            if (seen.contains(seriesHref)) continue
 
             val rawTitle = listOf(
                 card.selectFirst("h2")?.text(),
                 card.selectFirst("h3")?.text(),
-                card.selectFirst(".film-name a")?.text(),
-                card.selectFirst(".name a")?.text(),
-                card.selectFirst("a.d-title")?.text(),
-                img.attr("alt"),
-                a.attr("title")
+                card.selectFirst(".tt")?.ownText(),
+                a.attr("title"),
+                img.attr("alt")
             ).firstOrNull { !it.isNullOrBlank() && it.trim().length >= 2 } ?: continue
 
             val title = cleanTitleText(rawTitle)
@@ -118,54 +124,37 @@ object AnimeScraper {
 
             val poster = listOf(img.absUrl("data-src"), img.absUrl("data-lazy-src"), img.absUrl("src"))
                 .firstOrNull { it.startsWith("http") && !it.startsWith("data:") } ?: continue
-            val epBadge = card.selectFirst(".epx, .tick-eps, .ep")?.text()?.trim() ?: ""
-            seen.add(href)
-            result.add(AnimeItem(url = href, title = title, poster = poster, episodesCount = epBadge))
+            val epBadge = card.selectFirst(".epx, .ep")?.text()?.trim() ?: ""
+            seen.add(seriesHref)
+            result.add(AnimeItem(url = seriesHref, title = title, poster = poster, episodesCount = epBadge))
         }
-        return result.take(36)
+        return result.take(30)
     }
 
     suspend fun fetchHomeCatalog(): HomeCatalog = withContext(Dispatchers.IO) {
         for (base in liveSources) {
             try {
-                val cards = parseSiteCards(fetchText("$base/", "$base/"), base)
-                if (cards.isNotEmpty()) {
-                    val popCards = try {
-                        parseSiteCards(fetchText("$base/anime/?order=popular", "$base/"), base).ifEmpty { cards.reversed() }
-                    } catch (_: Exception) { cards.reversed() }
+                // خواندن مستقیم صفحات /anime/ تا همه کارت‌ها صفحه سریال واقعی با همه قسمت‌ها باشند
+                val ongoing = parseSiteCards(fetchText("$base/anime/?status=ongoing&order=update", "$base/"), base)
+                val updated = try {
+                    parseSiteCards(fetchText("$base/anime/?order=update", "$base/"), base)
+                } catch (_: Exception) { ongoing }
+                val popular = try {
+                    parseSiteCards(fetchText("$base/anime/?order=popular", "$base/"), base)
+                } catch (_: Exception) { ongoing.reversed() }
+
+                val baseList = ongoing.ifEmpty { updated }.ifEmpty { parseSiteCards(fetchText("$base/", "$base/"), base) }
+                if (baseList.isNotEmpty()) {
                     return@withContext HomeCatalog(
-                        airing = cards.take(14),
-                        seasonal = cards.drop(8).take(14).ifEmpty { cards },
-                        popular = popCards.take(14)
+                        airing = baseList.take(15),
+                        seasonal = updated.ifEmpty { baseList }.take(15),
+                        popular = popular.ifEmpty { baseList.reversed() }.take(15)
                     )
                 }
             } catch (_: Exception) {
             }
         }
-
-        try {
-            val gql = "query { airing: Page(page: 1, perPage: 14) { media(type: ANIME, status: RELEASING, sort: POPULARITY_DESC, isAdult: false) { id title { english romaji } coverImage { large } averageScore episodes seasonYear description(asHtml: false) } } }"
-            val req = Request.Builder()
-                .url("https://graphql.anilist.co")
-                .post(JSONObject().put("query", gql).toString().toRequestBody(JSON_MEDIA))
-                .header("User-Agent", UA)
-                .build()
-            val body = http.newCall(req).execute().use { it.body?.string() ?: "{}" }
-            val arr = JSONObject(body).optJSONObject("data")?.optJSONObject("airing")?.optJSONArray("media")
-            val list = ArrayList<AnimeItem>()
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val tObj = o.optJSONObject("title")
-                    val t = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" } ?: tObj?.optString("romaji") ?: "Anime"
-                    val p = o.optJSONObject("coverImage")?.optString("large") ?: ""
-                    list.add(AnimeItem("al://${o.optInt("id")}", t, p))
-                }
-            }
-            if (list.isNotEmpty()) return@withContext HomeCatalog(list, list.reversed(), list)
-        } catch (_: Exception) {
-        }
-        throw Exception("اتصال به سرورهای انیمه برقرار نشد. اینترنت یا لیست سایت‌ها را بررسی کنید.")
+        throw Exception("اتصال به سرور انیمه‌ها برقرار نشد. اینترنت خود را بررسی کنید.")
     }
 
     suspend fun searchAdvanced(
@@ -185,14 +174,8 @@ object AnimeScraper {
         if (orderBy.isNotBlank()) params.add("order=$orderBy")
 
         val paths = mutableListOf<String>()
-        if (qTrim.isNotBlank()) {
-            paths.add("/?s=$qEnc")
-            paths.add("/filter?keyword=$qEnc")
-            paths.add("/search?keyword=$qEnc")
-        }
-        if (params.isNotEmpty()) {
-            paths.add("/anime/?${params.joinToString("&")}")
-        }
+        if (qTrim.isNotBlank()) paths.add("/?s=$qEnc")
+        if (params.isNotEmpty()) paths.add("/anime/?${params.joinToString("&")}")
         if (paths.isEmpty()) return@withContext fetchHomeCatalog().airing
 
         for (base in liveSources) {
@@ -207,115 +190,76 @@ object AnimeScraper {
         emptyList()
     }
 
-    private fun extractEpisodesFromDoc(doc: org.jsoup.nodes.Document, baseUrl: String): List<EpisodeItem> {
-        // حذف سایدبار و فوتر تا هرگز لینک انیمه‌های دیگر وارد لیست قسمت‌ها نشود
+    private fun extractEpisodesFromSeriesDoc(doc: org.jsoup.nodes.Document, seriesUrl: String): List<EpisodeItem> {
         val cleanDoc = doc.clone()
         cleanDoc.select("aside, #sidebar, .sidebar, footer, header, nav, .related, .recommended").remove()
 
-        val strictContainers = listOf(
-            ".eplister ul li a",
-            ".episodelist ul li a",
-            "#episode_related li a",
-            ".ep-list a",
-            "#episodes a",
-            "ul.episodes li a"
-        )
+        val slug = extractSeriesSlug(seriesUrl)
         val byNumber = LinkedHashMap<String, EpisodeItem>()
-        for (sel in strictContainers) {
-            val els = cleanDoc.select(sel)
-            if (els.isEmpty()) continue
-            for (a in els) {
+
+        // روش ۱ (دقیق‌ترین و بدون هیچ پرش): فقط لینک‌هایی که دقیقاً اسلاگ همین انیمه + -episode- دارند
+        if (!slug.isNullOrBlank()) {
+            val epRegex = Regex("/${Regex.escape(slug)}-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE)
+            for (a in cleanDoc.select("a[href]")) {
                 val epUrl = a.absUrl("href").trim()
-                if (!epUrl.startsWith("http")) continue
-                val numRaw = a.selectFirst(".epl-num, .num, .ep-num")?.text()?.trim() ?: a.text().trim()
-                val numMatch = Regex("\\d+(?:\\.\\d+)?").find(numRaw)?.value ?: continue
-                val numVal = numMatch.toFloatOrNull() ?: continue
+                val m = epRegex.find(epUrl) ?: continue
+                val numVal = m.groupValues[1].toFloatOrNull() ?: continue
                 if (numVal <= 0f || numVal > 2000f) continue
                 val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
                 if (!byNumber.containsKey(norm)) {
                     byNumber[norm] = EpisodeItem(epUrl, norm, "")
                 }
             }
-            if (byNumber.isNotEmpty()) break
         }
 
-        // اگر AJAX لازم بود، فقط در صورتی قبول کن که پاسخ یک تکه HTML باشد (نه صفحه کامل ریدایرکت‌شده)
-        if (byNumber.size <= 1) {
-            val dataId = cleanDoc.selectFirst("[data-id]")?.attr("data-id")
-            if (!dataId.isNullOrBlank()) {
-                val origin = Regex("^https?://[^/]+").find(baseUrl)?.value ?: ""
-                for (ajaxUrl in listOf("$origin/ajax/episode/list/$dataId", "$origin/ajax/v2/episode/list/$dataId")) {
-                    try {
-                        val raw = fetchText(ajaxUrl, baseUrl)
-                        if (raw.contains("<!DOCTYPE", ignoreCase = true) || raw.contains("<html", ignoreCase = true)) continue
-                        val htmlPart = if (raw.trim().startsWith("{")) {
-                            JSONObject(raw).optString("html", "")
-                        } else raw
-                        if (htmlPart.isBlank()) continue
-                        val aDoc = Jsoup.parse(htmlPart, baseUrl)
-                        for (a in aDoc.select("a[href]")) {
-                            val epUrl = a.absUrl("href").trim()
-                            if (!epUrl.startsWith("http")) continue
-                            val numStr = a.attr("data-number").ifBlank { a.text() }
-                            val numMatch = Regex("\\d+(?:\\.\\d+)?").find(numStr)?.value ?: continue
-                            val numVal = numMatch.toFloatOrNull() ?: continue
-                            if (numVal <= 0f || numVal > 2000f) continue
-                            val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
-                            if (!byNumber.containsKey(norm)) byNumber[norm] = EpisodeItem(epUrl, norm, "")
-                        }
-                        if (byNumber.size > 1) break
-                    } catch (_: Exception) {
-                    }
+        // روش ۲ (پشتیبان برای قالب‌های دیگر): فقط داخل .eplister
+        if (byNumber.isEmpty()) {
+            for (a in cleanDoc.select(".eplister ul li a, .episodelist ul li a")) {
+                val epUrl = a.absUrl("href").trim()
+                if (!epUrl.startsWith("http")) continue
+                val m = Regex("-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(epUrl)
+                    ?: Regex("\\d+(?:\\.\\d+)?").find(a.selectFirst(".epl-num")?.text() ?: a.text())
+                    ?: continue
+                val numVal = m.groupValues.last().toFloatOrNull() ?: continue
+                if (numVal <= 0f || numVal > 2000f) continue
+                val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
+                if (!byNumber.containsKey(norm)) {
+                    byNumber[norm] = EpisodeItem(epUrl, norm, "")
                 }
             }
         }
+
         return byNumber.values.sortedBy { it.number.toFloatOrNull() ?: 9999f }
     }
 
     suspend fun getAnimeDetailWithEpisodes(item: AnimeItem): AnimeDetail = withContext(Dispatchers.IO) {
-        val targetUrl = if (item.url.startsWith("http")) item.url else {
-            val qEnc = URLEncoder.encode(item.title, "UTF-8")
-            var found: String? = null
-            for (base in liveSources) {
-                try {
-                    val cards = parseSiteCards(fetchText("$base/?s=$qEnc", "$base/"), base)
-                    if (cards.isNotEmpty()) { found = cards.first().url; break }
-                } catch (_: Exception) {}
-            }
-            found ?: item.url
-        }
-
+        val seriesUrl = toSeriesUrl(item.url)
         var desc = item.synopsis
         var eps: List<EpisodeItem> = emptyList()
-        if (targetUrl.startsWith("http")) {
+        var finalTitle = cleanTitleText(item.title)
+
+        if (seriesUrl.startsWith("http")) {
             try {
-                val html = fetchText(targetUrl, targetUrl)
-                var doc = Jsoup.parse(html, targetUrl)
-                eps = extractEpisodesFromDoc(doc, targetUrl)
-                if (eps.size <= 1) {
-                    val seriesLink = doc.selectFirst("a.series, .allc a[href], .breadcrumb a[href*=/anime/], .anime-info a[href]")?.absUrl("href")
-                        ?: targetUrl.replace(Regex("-episode-\\d+/?$", RegexOption.IGNORE_CASE), "/")
-                    if (seriesLink.isNotBlank() && seriesLink != targetUrl) {
-                        try {
-                            val sDoc = Jsoup.parse(fetchText(seriesLink, targetUrl), seriesLink)
-                            val sEps = extractEpisodesFromDoc(sDoc, seriesLink)
-                            if (sEps.size > eps.size) {
-                                doc = sDoc
-                                eps = sEps
-                            }
-                        } catch (_: Exception) {}
-                    }
+                val html = fetchText(seriesUrl, seriesUrl)
+                val doc = Jsoup.parse(html, seriesUrl)
+                eps = extractEpisodesFromSeriesDoc(doc, seriesUrl)
+                doc.selectFirst("h1.entry-title, .infox h1")?.text()?.takeIf { it.isNotBlank() }?.let {
+                    finalTitle = cleanTitleText(it)
                 }
                 if (desc.isBlank()) {
-                    desc = doc.selectFirst(".entry-content, .synp, .film-description, .desc")?.text()?.take(500) ?: ""
+                    desc = doc.selectFirst(".entry-content, .synp .entry-content, .synp")?.text()?.take(500) ?: ""
                 }
-                if (eps.isEmpty()) eps = listOf(EpisodeItem(targetUrl, "1", "پخش"))
             } catch (_: Exception) {
             }
         }
+
+        if (eps.isEmpty() && item.url.startsWith("http")) {
+            eps = listOf(EpisodeItem(item.url, "1", "پخش"))
+        }
+
         AnimeDetail(
-            url = targetUrl,
-            title = cleanTitleText(item.title),
+            url = seriesUrl,
+            title = finalTitle,
             poster = item.poster,
             description = desc.ifBlank { "برای تماشا روی شماره قسمت مورد نظر بزنید." },
             score = item.score,
@@ -331,8 +275,8 @@ object AnimeScraper {
             val html = fetchText(epUrl, epUrl)
             direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
             val doc = Jsoup.parse(html, epUrl)
-            val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src]")
-            val src = iframe?.absUrl("src")?.trim() ?: ""
+            val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src], iframe[data-src]")
+            val src = iframe?.absUrl("src")?.ifBlank { iframe.absUrl("data-src") }?.trim() ?: ""
             if (src.startsWith("http")) embedUrl = src
         } catch (_: Exception) {
         }

@@ -32,13 +32,7 @@ object RemoteConfig {
 
     private val defaultSources = listOf(
         "https://gogoanimetv.at",
-        "https://gogoanime.forum",
-        "https://gogoanime4.org",
-        "https://9anime.mov",
-        "https://9animetv.asia",
-        "https://gogoanime.by",
-        "https://9anime.or.at",
-        "https://aniwaves.org"
+        "https://gogoanime.by"
     )
 
     private val fastHttp = OkHttpClient.Builder()
@@ -96,7 +90,8 @@ object RemoteConfig {
                     if (u.startsWith("http")) sources.add(u)
                 }
             }
-            val merged = (sources + defaultSources).distinct()
+            // سایت تست‌شده gogoanimetv.at همیشه اولویت اول است
+            val merged = (defaultSources + sources).distinct()
             AnimeScraper.updateSources(merged)
             LiveConfig(
                 sources = merged,

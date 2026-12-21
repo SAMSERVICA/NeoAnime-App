@@ -470,9 +470,9 @@ fun KuroStreamApp() {
                             }
                             else -> {
                                 Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 10.dp)) {
-                                    AnimeCarouselSection("جدیدترین و در حال پخش", homeCatalog.airing, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
+                                    AnimeCarouselSection("در حال پخش", homeCatalog.airing, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
                                     Spacer(Modifier.height(18.dp))
-                                    AnimeCarouselSection("برترین انیمه‌های فصل", homeCatalog.seasonal, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
+                                    AnimeCarouselSection("جدیدترین‌ها", homeCatalog.seasonal, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
                                     Spacer(Modifier.height(18.dp))
                                     AnimeCarouselSection("محبوب‌ترین انیمه‌ها", homeCatalog.popular, cardBg, borderColor, textMain, textSub, primary) { openAnime(it) }
                                 }
