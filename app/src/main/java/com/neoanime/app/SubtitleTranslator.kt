@@ -173,29 +173,33 @@ object SubtitleTranslator {
         }
     }
 
-    private fun translateBatchGoogle(lines: List<String>): List<String>? = try {
-        val q = URLEncoder.encode(lines.joinToString("\n"), "UTF-8")
-        val raw = downloadText("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q") ?: return null
-        val sents = JSONArray(raw).getJSONArray(0)
-        val sb = StringBuilder()
-        for (i in 0 until sents.length()) sb.append(sents.optJSONArray(i)?.optString(0, "") ?: "")
-        val out = sb.toString().trim().split("\n").map { it.trim() }
-        if (out.size == lines.size) out else null
-    } catch (_: Exception) {
-        null
+    private fun translateBatchGoogle(lines: List<String>): List<String>? {
+        return try {
+            val q = URLEncoder.encode(lines.joinToString("\n"), "UTF-8")
+            val raw = downloadText("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q") ?: return null
+            val sents = JSONArray(raw).getJSONArray(0)
+            val sb = StringBuilder()
+            for (i in 0 until sents.length()) sb.append(sents.optJSONArray(i)?.optString(0, "") ?: "")
+            val out = sb.toString().trim().split("\n").map { it.trim() }
+            if (out.size == lines.size) out else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private fun translateMyMemory(lines: List<String>): List<String>? = try {
-        val j = lines.joinToString("\n")
-        if (j.length > 400) return null
-        val raw = downloadText("https://api.mymemory.translated.net/get?q=${URLEncoder.encode(j, "UTF-8")}&langpair=en|fa") ?: return null
-        val obj = JSONObject(raw)
-        if (obj.optInt("responseStatus", 0) != 200) return null
-        val txt = obj.optJSONObject("responseData")?.optString("translatedText", "") ?: return null
-        val out = txt.trim().split("\n").map { it.trim() }
-        if (out.size == lines.size) out else null
-    } catch (_: Exception) {
-        null
+    private fun translateMyMemory(lines: List<String>): List<String>? {
+        return try {
+            val j = lines.joinToString("\n")
+            if (j.length > 400) return null
+            val raw = downloadText("https://api.mymemory.translated.net/get?q=${URLEncoder.encode(j, "UTF-8")}&langpair=en|fa") ?: return null
+            val obj = JSONObject(raw)
+            if (obj.optInt("responseStatus", 0) != 200) return null
+            val txt = obj.optJSONObject("responseData")?.optString("translatedText", "") ?: return null
+            val out = txt.trim().split("\n").map { it.trim() }
+            if (out.size == lines.size) out else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun polishPersian(input: String): String {
