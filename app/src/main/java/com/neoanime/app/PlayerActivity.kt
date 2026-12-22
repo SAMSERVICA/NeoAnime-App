@@ -52,6 +52,8 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -95,6 +97,8 @@ class PlayerActivity : ComponentActivity() {
     @Volatile private var currentEmbedUrl: String? = null
 
     private var textRecognizer: TextRecognizer? = null
+    private var activeTransJob: Job? = null
+    private var previewTransJob: Job? = null
     private val liveTransCache = ConcurrentHashMap<String, String>()
     @Volatile private var lastOcrNorm = ""
     private var emptyOcrTicks = 0
@@ -137,7 +141,7 @@ class PlayerActivity : ComponentActivity() {
                 if (persianSubEnabled) {
                     captureAndTranslateFrame()
                 }
-                mainHandler.postDelayed(this, 450)
+                mainHandler.postDelayed(this, 250)
             }
         }
     }
@@ -190,7 +194,7 @@ class PlayerActivity : ComponentActivity() {
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(640, 360)
+            activeTv.getBitmap(854, 480)
         } catch (_: Exception) {
             null
         }
@@ -199,7 +203,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
 
-        val cropTop = (full.height * 0.68f).toInt().coerceIn(0, full.height - 16)
+        val cropTop = (full.height * 0.71f).toInt().coerceIn(0, full.height - 16)
         val cropHeight = (full.height - cropTop).coerceAtLeast(16)
         val cropped: Bitmap = try {
             Bitmap.createBitmap(full, 0, cropTop, full.width, cropHeight)
@@ -237,6 +241,9 @@ class PlayerActivity : ComponentActivity() {
                 if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) return@addOnSuccessListener
 
                 lastOcrNorm = norm
+                activeTransJob?.cancel()
+                previewTransJob?.cancel()
+
                 val engSnapshot = selectedEngine
                 val cacheKey = "$engSnapshot:$norm"
                 val cached = liveTransCache[cacheKey]
@@ -245,11 +252,33 @@ class PlayerActivity : ComponentActivity() {
                     return@addOnSuccessListener
                 }
 
+                // مخفی کردن فوری زیرنویس قبلی تا هیچ‌وقت روی دیالوگ جدید جا نماند
+                liveSubBoxRef?.visibility = View.GONE
+
                 val targetNorm = norm
-                lifecycleScope.launch(Dispatchers.IO) {
+                val answeredByMain = AtomicBoolean(false)
+
+                // اگر روی auto یا gemini است، برای جلوگیری از تاخیر، یک پیش‌نمایش فوری (~200ms) نشان بده و بعد با جمینای ارتقا بده
+                if (engSnapshot == "auto" || engSnapshot == "gemini") {
+                    previewTransJob = lifecycleScope.launch(Dispatchers.IO) {
+                        delay(260)
+                        if (answeredByMain.get() || lastOcrNorm != targetNorm) return@launch
+                        val fast = SubtitleTranslator.translateFastPreview(joined)
+                        if (fast != null && fast.first.isNotBlank() && !answeredByMain.get()) {
+                            withContext(Dispatchers.Main) {
+                                if (persianSubEnabled && lastOcrNorm == targetNorm && !answeredByMain.get()) {
+                                    showLivePersianSub(fast.first)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                activeTransJob = lifecycleScope.launch(Dispatchers.IO) {
                     val (fa, usedEng) = SubtitleTranslator.translateLiveLine(joined, engSnapshot)
                     if (fa.isNotBlank()) {
-                        if (liveTransCache.size > 500) liveTransCache.clear()
+                        answeredByMain.set(true)
+                        if (liveTransCache.size > 600) liveTransCache.clear()
                         liveTransCache[cacheKey] = fa
                         activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(usedEng.substringAfter(":"))} ✓"
                         withContext(Dispatchers.Main) {
@@ -1091,7 +1120,7 @@ class PlayerActivity : ComponentActivity() {
                 liveSubBoxRef?.bringToFront()
                 topBarRef?.bringToFront()
                 mainHandler.removeCallbacks(liveOcrTicker)
-                mainHandler.postDelayed(liveOcrTicker, 700)
+                mainHandler.postDelayed(liveOcrTicker, 350)
             }
         }
 
@@ -1153,7 +1182,7 @@ class PlayerActivity : ComponentActivity() {
         super.onResume()
         if (streamCaptured.get()) {
             mainHandler.removeCallbacks(liveOcrTicker)
-            mainHandler.postDelayed(liveOcrTicker, 450)
+            mainHandler.postDelayed(liveOcrTicker, 250)
         }
     }
 

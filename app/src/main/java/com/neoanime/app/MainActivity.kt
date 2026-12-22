@@ -125,9 +125,16 @@ fun KuroStreamApp() {
         var rememberMe by remember { mutableStateOf(initialCreds.first) }
         var emailInput by remember { mutableStateOf(initialCreds.second) }
         var passInput by remember { mutableStateOf(initialCreds.third) }
-        var isRegisterMode by remember { mutableStateOf(initialCreds.second.isBlank()) }
+        var isRegisterMode by remember { mutableStateOf(false) }
         var authMsg by remember { mutableStateOf<String?>(null) }
         var authLoading by remember { mutableStateOf(false) }
+        var showResetDialog by remember { mutableStateOf(false) }
+        var resetStep by remember { mutableIntStateOf(1) }
+        var resetEmail by remember { mutableStateOf("") }
+        var resetCode by remember { mutableStateOf("") }
+        var resetNewPass by remember { mutableStateOf("") }
+        var resetMsg by remember { mutableStateOf<String?>(null) }
+        var resetLoading by remember { mutableStateOf(false) }
 
         var liveConfig by remember { mutableStateOf(RemoteConfig.fallbackConfig()) }
         var showNotice by remember { mutableStateOf(false) }
@@ -546,7 +553,8 @@ fun KuroStreamApp() {
             }
 
             if (showAuthScreen) {
-                GlassAuthScreen(
+                NeoAuthScreen(
+                    palette = palette,
                     emailInput = emailInput,
                     onEmailChange = { emailInput = it },
                     passInput = passInput,
@@ -559,12 +567,108 @@ fun KuroStreamApp() {
                     authLoading = authLoading,
                     onSubmit = { submitAuth() },
                     onForgotClick = {
-                        Toast.makeText(ctx, "برای بازیابی رمز عبور با پشتیبانی تماس بگیرید", Toast.LENGTH_SHORT).show()
+                        resetEmail = emailInput.trim()
+                        resetCode = ""
+                        resetNewPass = ""
+                        resetMsg = null
+                        resetStep = 1
+                        showResetDialog = true
                     },
                     onDismiss = {
                         if (!authLoading) {
                             showAuthScreen = false
                             pendingAnime = null
+                        }
+                    }
+                )
+            }
+
+            if (showResetDialog) {
+                AlertDialog(
+                    onDismissRequest = { if (!resetLoading) showResetDialog = false },
+                    containerColor = palette.paper,
+                    title = {
+                        Text(
+                            if (resetStep == 1) "بازیابی رمز عبور" else "تغییر رمز عبور با کد ۶ رقمی",
+                            color = palette.ink,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 16.sp
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (resetStep == 1) {
+                                Text("ایمیلی که با آن ثبت‌نام کرده‌اید را وارد کنید تا کد بازیابی ارسال شود:", color = palette.muted, fontSize = 12.5.sp)
+                                OutlinedTextField(
+                                    value = resetEmail,
+                                    onValueChange = { resetEmail = it },
+                                    singleLine = true,
+                                    label = { Text("ایمیل") }
+                                )
+                            } else {
+                                Text("کد ۶ رقمی ارسال‌شده به ایمیل و رمز عبور جدید را وارد کنید:", color = palette.muted, fontSize = 12.5.sp)
+                                OutlinedTextField(
+                                    value = resetCode,
+                                    onValueChange = { resetCode = it },
+                                    singleLine = true,
+                                    label = { Text("کد ۶ رقمی") }
+                                )
+                                OutlinedTextField(
+                                    value = resetNewPass,
+                                    onValueChange = { resetNewPass = it },
+                                    singleLine = true,
+                                    label = { Text("رمز عبور جدید (حداقل ۶ کاراکتر)") }
+                                )
+                            }
+                            if (!resetMsg.isNullOrBlank()) {
+                                Text(resetMsg!!, color = palette.red, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                .clickable(enabled = !resetLoading) {
+                                    scope.launch {
+                                        resetLoading = true
+                                        resetMsg = null
+                                        try {
+                                            if (resetStep == 1) {
+                                                val msg = AuthApi.requestPasswordReset(resetEmail)
+                                                resetMsg = msg
+                                                resetStep = 2
+                                            } else {
+                                                val (tok, prof) = AuthApi.confirmPasswordReset(resetEmail, resetCode, resetNewPass)
+                                                prefs.edit().putString("auth_token", tok).apply()
+                                                authToken = tok
+                                                userProfile = prof
+                                                emailInput = resetEmail
+                                                passInput = resetNewPass
+                                                showResetDialog = false
+                                                showAuthScreen = false
+                                                refreshCloudLibrary(tok)
+                                                Toast.makeText(ctx, "رمز عبور با موفقیت تغییر کرد و وارد شدید ✓", Toast.LENGTH_LONG).show()
+                                            }
+                                        } catch (e: Exception) {
+                                            resetMsg = e.message ?: "خطا در بازیابی رمز"
+                                        } finally {
+                                            resetLoading = false
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                if (resetLoading) "صبر کنید..." else if (resetStep == 1) "ارسال کد" else "تغییر رمز",
+                                color = Color(0xFF111111),
+                                fontWeight = FontWeight.Black
+                            )
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { if (!resetLoading) showResetDialog = false }) {
+                            Text("انصراف", color = palette.ink, fontWeight = FontWeight.Bold)
                         }
                     }
                 )

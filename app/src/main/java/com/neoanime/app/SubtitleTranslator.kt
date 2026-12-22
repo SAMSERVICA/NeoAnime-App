@@ -12,16 +12,16 @@ import java.util.concurrent.TimeUnit
 object SubtitleTranslator {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val fastHttp = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
 
     val ENGINES = listOf(
-        "auto" to "خودکار (جمینای پنل + پشتیبان رایگان)",
+        "auto" to "خودکار (فوری + ارتقا با جمینای)",
         "gemini" to "Gemini AI (محاوره‌ای از پنل)",
         "microsoft" to "Microsoft / Edge (رایگان و روان)",
         "google" to "Google Translate (رایگان)",
@@ -33,12 +33,20 @@ object SubtitleTranslator {
         return ENGINES.firstOrNull { it.first == key }?.second ?: "خودکار"
     }
 
+    // ترجمه فوری (~200ms) برای جلوگیری از عقب‌ماندگی زیرنویس هنگام کار با جمینای
+    fun translateFastPreview(sourceText: String): Pair<String, String>? {
+        val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isBlank()) return null
+        translateMicrosoft(cleaned)?.let { return polishPersian(it, colloquial = true) to "microsoft" }
+        translateGoogle(cleaned)?.let { return polishPersian(it, colloquial = true) to "google" }
+        return null
+    }
+
     fun translateLiveLine(sourceText: String, engine: String = "auto"): Pair<String, String> {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
         val eng = engine.trim().lowercase().ifBlank { "auto" }
 
-        // 1) اگر روی auto یا gemini است، اول مستقیم به سرور (کلید جمینای پنل) بفرست
         if (eng == "auto" || eng == "gemini") {
             val srv = translateViaPanelServer(cleaned, eng)
             if (srv != null && srv.first.isNotBlank()) {
@@ -46,7 +54,6 @@ object SubtitleTranslator {
             }
         }
 
-        // 2) اجرای موتور انتخاب‌شده به‌صورت مستقیم و سریع با زنجیره پشتیبان
         val order = when (eng) {
             "microsoft" -> listOf("microsoft", "google", "lingva", "mymemory")
             "google" -> listOf("google", "microsoft", "lingva", "mymemory")
@@ -222,12 +229,31 @@ object SubtitleTranslator {
         if (colloquial) {
             s = s.replace(Regex("^آیا\\s+"), "")
             val phrases = listOf(
+                "با آن، مرد" to "ولش کن بابا", "آسیب ناپذیر" to "آسیب‌ناپذیر",
+                "صدق کند" to "صدق کنه", "صدق می‌کند" to "صدق می‌کنه",
+                "ادعا می‌کنند که" to "ادعا می‌کنن که", "تلاش می‌کنند" to "سعی می‌کنن",
+                "به نظر می‌رسد" to "به نظر میاد", "به نظر می‌آید" to "به نظر میاد",
+                "اما اگر" to "ولی اگه", "زیرا که" to "چون", "چرا که" to "چون",
+                "در حال حاضر" to "الان", "هم‌اکنون" to "الان", "تا به حال" to "تاحالا",
                 "چه چیزی" to "چی", "چه کسی" to "کی", "هیچ چیز" to "هیچی", "همه چیز" to "همه‌چی",
                 "آن را" to "اونو", "این را" to "اینو", "او را" to "اونو", "تو را" to "تورو",
-                "ما را" to "مارو", "شما را" to "شمارو", "می‌خواهم" to "می‌خوام", "می‌خواهد" to "می‌خواد",
-                "می‌توانم" to "می‌تونم", "می‌تواند" to "می‌تونه", "می‌دانم" to "می‌دونم", "می‌داند" to "می‌دونه",
-                "می‌شود" to "می‌شه", "نمی‌شود" to "نمی‌شه", "می‌کند" to "می‌کنه", "آن‌ها" to "اونا",
-                "این‌ها" to "اینا", "بسیار" to "خیلی", "اکنون" to "الان", "چگونه" to "چطوری", "اگر" to "اگه"
+                "ما را" to "مارو", "شما را" to "شمارو", "آن‌ها را" to "اونارو", "این‌ها را" to "اینارو",
+                "می‌خواهم" to "می‌خوام", "می‌خواهی" to "می‌خوای", "می‌خواهد" to "می‌خواد", "می‌خواهند" to "می‌خوان",
+                "نمی‌خواهم" to "نمی‌خوام", "نمی‌خواهد" to "نمی‌خواد",
+                "می‌توانم" to "می‌تونم", "می‌توانی" to "می‌تونی", "می‌تواند" to "می‌تونه", "می‌توانند" to "می‌تونن",
+                "نمی‌توانم" to "نمی‌تونم", "نمی‌تواند" to "نمی‌تونه",
+                "می‌دانم" to "می‌دونم", "می‌دانی" to "می‌دونی", "می‌داند" to "می‌دونه", "می‌دانند" to "می‌دونن",
+                "نمی‌دانم" to "نمی‌دونم", "نمی‌داند" to "نمی‌دونه",
+                "می‌شود" to "می‌شه", "می‌شوند" to "می‌شن", "نمی‌شود" to "نمی‌شه",
+                "می‌کند" to "می‌کنه", "می‌کنند" to "می‌کنن", "نمی‌کند" to "نمی‌کنه",
+                "می‌گویم" to "می‌گم", "می‌گویی" to "می‌گی", "می‌گوید" to "می‌گه", "می‌گویند" to "می‌گن",
+                "می‌روم" to "می‌رم", "می‌رود" to "می‌ره", "می‌روند" to "می‌رن",
+                "می‌آیم" to "میام", "می‌آید" to "میاد", "می‌آیند" to "میان",
+                "می‌باشد" to "هست", "نمی‌باشد" to "نیست",
+                "آن‌ها" to "اونا", "این‌ها" to "اینا", "آنها" to "اونا", "اینها" to "اینا",
+                "نیز " to "هم ", "بسیار " to "خیلی ", "اکنون" to "الان",
+                "چگونه" to "چطوری", "اگر " to "اگه ", "دیگر " to "دیگه ",
+                "چیست" to "چیه", "کیست" to "کیه", "آنجا" to "اونجا", "اینجا" to "اینجا"
             )
             for ((from, to) in phrases) {
                 s = s.replace(from, to)

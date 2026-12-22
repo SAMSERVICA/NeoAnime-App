@@ -11,8 +11,8 @@ android {
         applicationId = "com.kurostream.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "6.4"
+        versionCode = 24
+        versionName = "6.7"
     }
 
     buildTypes {
