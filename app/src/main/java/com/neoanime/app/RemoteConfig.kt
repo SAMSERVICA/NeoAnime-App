@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit
 data class LiveConfig(
     val sources: List<String>,
     val subtitlesEnabled: Boolean,
+    val defaultTranslator: String,
     val vipEnabled: Boolean,
     val maintenanceMode: Boolean,
     val maintenanceMessage: String,
@@ -24,7 +25,7 @@ data class LiveConfig(
 )
 
 object RemoteConfig {
-    const val CURRENT_VERSION_CODE = 18
+    const val CURRENT_VERSION_CODE = 21
 
     private const val ENC_BASE_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNA=="
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
@@ -58,6 +59,7 @@ object RemoteConfig {
         return LiveConfig(
             sources = defaultSources,
             subtitlesEnabled = true,
+            defaultTranslator = "auto",
             vipEnabled = false,
             maintenanceMode = false,
             maintenanceMessage = "",
@@ -100,11 +102,12 @@ object RemoteConfig {
                     }
                 }
             }
-            val merged = (defaultSources + sources).distinct()
+            val merged = (sources + defaultSources).distinct()
             AnimeScraper.updateSources(merged)
             LiveConfig(
                 sources = merged,
                 subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
+                defaultTranslator = obj.optString("default_translator", "auto").ifBlank { "auto" },
                 vipEnabled = obj.optBoolean("vip_enabled", false),
                 maintenanceMode = obj.optBoolean("maintenance_mode", false),
                 maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),

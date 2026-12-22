@@ -35,7 +35,8 @@ data class AnimeDetail(
 data class HomeCatalog(
     val airing: List<AnimeItem>,
     val seasonal: List<AnimeItem>,
-    val popular: List<AnimeItem>
+    val popular: List<AnimeItem>,
+    val classics: List<AnimeItem>
 )
 
 object AnimeScraper {
@@ -43,7 +44,7 @@ object AnimeScraper {
 
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -177,6 +178,9 @@ object AnimeScraper {
                 val popular = try {
                     parseSiteCards(fetchText("$base/anime/?order=popular", "$base/"), base)
                 } catch (_: Exception) { ongoing.reversed() }
+                val classics = try {
+                    parseSiteCards(fetchText("$base/anime/?status=completed&order=popular&page=3", "$base/"), base)
+                } catch (_: Exception) { popular.reversed() }
 
                 val baseList = ongoing
                     .ifEmpty { updated }
@@ -185,7 +189,8 @@ object AnimeScraper {
                     return@withContext HomeCatalog(
                         airing = baseList.take(15),
                         seasonal = updated.ifEmpty { baseList.drop(5).ifEmpty { baseList } }.take(15),
-                        popular = popular.ifEmpty { baseList.reversed() }.take(15)
+                        popular = popular.ifEmpty { baseList.reversed() }.take(15),
+                        classics = classics.ifEmpty { popular.reversed() }.take(15)
                     )
                 }
             } catch (_: Exception) {
@@ -199,13 +204,14 @@ object AnimeScraper {
         genreName: String,
         status: String,
         type: String,
-        orderBy: String
+        orderBy: String,
+        page: Int = 1
     ): List<AnimeItem> = withContext(Dispatchers.IO) {
         val qTrim = query.trim()
         val qEnc = URLEncoder.encode(qTrim, "UTF-8")
         val hasFilters = genreName.isNotBlank() || status.isNotBlank() || type.isNotBlank() || orderBy.isNotBlank()
 
-        if (!hasFilters && qTrim.isBlank()) {
+        if (!hasFilters && qTrim.isBlank() && page <= 1) {
             return@withContext fetchHomeCatalog().airing
         }
 
@@ -213,12 +219,13 @@ object AnimeScraper {
             val found = LinkedHashMap<String, AnimeItem>()
             for (base in liveSources) {
                 try {
-                    val cards = parseSiteCards(fetchText("$base/?s=$qEnc", "$base/"), base)
+                    val path = if (page <= 1) "/?s=$qEnc" else "/page/$page/?s=$qEnc"
+                    val cards = parseSiteCards(fetchText("$base$path", "$base/"), base)
                     cards.forEach { c ->
                         val k = c.title.lowercase().replace(Regex("[^a-z0-9]"), "")
                         if (!found.containsKey(k)) found[k] = c
                     }
-                    if (found.size >= 10) break
+                    if (found.size >= 12) break
                 } catch (_: Exception) {
                 }
             }
@@ -246,23 +253,22 @@ object AnimeScraper {
         val primaryBase = liveSources.firstOrNull { it.contains("gogoanimetv", true) } ?: liveSources.first()
 
         try {
-            val cards = if (isOldest) {
-                var picked: List<AnimeItem> = emptyList()
-                for (pg in listOf(12, 6, 3, 1)) {
+            val targetPg = if (isOldest) (10 + page) else page
+            val url = if (targetPg <= 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$targetPg&$queryStr"
+            var cards = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
+            if (isOldest && cards.isEmpty() && page == 1) {
+                for (pg in listOf(6, 3, 1)) {
                     try {
-                        val url = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$pg&$queryStr"
-                        val c = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
+                        val fallbackUrl = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$pg&$queryStr"
+                        val c = parseSiteCards(fetchText(fallbackUrl, "$primaryBase/"), primaryBase)
                         if (c.isNotEmpty()) {
-                            picked = c.reversed()
+                            cards = c
                             break
                         }
-                    } catch (_: Exception) {
-                    }
+                    } catch (_: Exception) {}
                 }
-                picked
-            } else {
-                parseSiteCards(fetchText("$primaryBase/anime/?$queryStr", "$primaryBase/"), primaryBase)
             }
+            if (isOldest) cards = cards.reversed()
 
             if (cards.isNotEmpty()) {
                 val filtered = if (qTrim.isNotBlank()) {
@@ -275,7 +281,8 @@ object AnimeScraper {
 
         if (qTrim.isNotBlank()) {
             try {
-                val cards = parseSiteCards(fetchText("$primaryBase/?s=$qEnc", "$primaryBase/"), primaryBase)
+                val path = if (page <= 1) "/?s=$qEnc" else "/page/$page/?s=$qEnc"
+                val cards = parseSiteCards(fetchText("$primaryBase$path", "$primaryBase/"), primaryBase)
                 if (cards.isNotEmpty()) return@withContext if (isOldest) cards.reversed() else cards
             } catch (_: Exception) {
             }

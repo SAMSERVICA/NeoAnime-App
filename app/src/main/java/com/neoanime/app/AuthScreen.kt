@@ -256,7 +256,6 @@ fun GlassAuthScreen(
                             }
                         }
 
-                        // مرا به خاطر بسپار و فراموشی رمز فقط در بخش ورود نمایش داده می‌شوند
                         if (!isRegisterMode) {
                             Spacer(Modifier.height(14.dp))
                             Row(

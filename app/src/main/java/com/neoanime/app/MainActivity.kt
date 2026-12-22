@@ -2,6 +2,7 @@ package com.neoanime.app
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -10,7 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -30,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -100,7 +99,7 @@ fun KuroStreamApp() {
     var accentHex by remember { mutableStateOf(prefs.getString("accent_hex", "#FF6B1A") ?: "#FF6B1A") }
     var densityMode by remember { mutableStateOf(prefs.getString("density_mode", "cozy") ?: "cozy") }
     var autoFaSub by remember { mutableStateOf(prefs.getBoolean("auto_fa_sub", true)) }
-    var useLlmSub by remember { mutableStateOf(prefs.getBoolean("use_llm_sub", true)) }
+    var subEngine by remember { mutableStateOf(prefs.getString("sub_engine", "auto") ?: "auto") }
 
     val palette = buildNeoPalette(darkMode, accentHex, densityMode)
 
@@ -133,11 +132,12 @@ fun KuroStreamApp() {
         var liveConfig by remember { mutableStateOf(RemoteConfig.fallbackConfig()) }
         var showNotice by remember { mutableStateOf(false) }
 
-        var homeCatalog by remember { mutableStateOf(HomeCatalog(emptyList(), emptyList(), emptyList())) }
+        var homeCatalog by remember { mutableStateOf(HomeCatalog(emptyList(), emptyList(), emptyList(), emptyList())) }
         var homeLoading by remember { mutableStateOf(true) }
         var homeError by remember { mutableStateOf<String?>(null) }
 
         var searchResults by remember { mutableStateOf<List<AnimeItem>>(emptyList()) }
+        var currentPage by remember { mutableIntStateOf(1) }
         var favorites by remember { mutableStateOf(loadLocalFavorites(ctx)) }
         var history by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
         var myListFilterText by remember { mutableStateOf("") }
@@ -209,11 +209,6 @@ fun KuroStreamApp() {
         }
 
         fun openAnime(item: AnimeItem) {
-            if (authToken.isBlank()) {
-                pendingAnime = item
-                openAuth()
-                return
-            }
             scope.launch {
                 loading = true
                 try {
@@ -259,7 +254,6 @@ fun KuroStreamApp() {
                     } else {
                         AuthApi.login(em, passInput)
                     }
-                    // ذخیره اطلاعات فقط از بخش ورود با تیک مرا به خاطر بسپار
                     if (!isRegisterMode) {
                         CredentialVault.save(ctx, rememberMe, em, passInput)
                     }
@@ -280,7 +274,7 @@ fun KuroStreamApp() {
             }
         }
 
-        fun executeSearch() {
+        fun executeSearch(page: Int = 1, append: Boolean = false) {
             scope.launch {
                 loading = true
                 searchEmptyMsg = null
@@ -291,12 +285,14 @@ fun KuroStreamApp() {
                         genreName = selGenre.first,
                         status = selStatus.first,
                         type = selType.first,
-                        orderBy = selOrder.first
+                        orderBy = selOrder.first,
+                        page = page
                     )
-                    searchResults = res
-                    if (res.isEmpty()) searchEmptyMsg = "انیمه‌ای با این مشخصات پیدا نشد."
+                    currentPage = page
+                    searchResults = if (append) (searchResults + res).distinctBy { it.url } else res
+                    if (searchResults.isEmpty()) searchEmptyMsg = "انیمه‌ای با این مشخصات پیدا نشد."
                 } catch (e: Exception) {
-                    searchEmptyMsg = "خطا در جستجو: ${e.message}"
+                    if (!append) searchEmptyMsg = "خطا در جستجو: ${e.message}"
                 } finally {
                     loading = false
                 }
@@ -307,6 +303,7 @@ fun KuroStreamApp() {
             val cfg = RemoteConfig.fetchOrFallback()
             liveConfig = cfg
             if (cfg.noticeEnabled && cfg.noticeText.isNotBlank()) showNotice = true
+            if (!prefs.contains("sub_engine")) subEngine = cfg.defaultTranslator
             if (authToken.isNotBlank()) refreshCloudLibrary(authToken)
             loadHome()
         }
@@ -318,6 +315,22 @@ fun KuroStreamApp() {
                 Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Box(modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(20.dp)) {
                         Text(liveConfig.maintenanceMessage, color = palette.ink, textAlign = TextAlign.Center, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                return@Box
+            }
+
+            if (liveConfig.forceUpdate && liveConfig.latestVersion > RemoteConfig.CURRENT_VERSION_CODE && liveConfig.updateUrl.startsWith("http")) {
+                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.neoSurface(palette.paper, palette.line, palette.shadow).padding(20.dp)) {
+                        Text("نسخه جدید منتشر شده است!", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Box(
+                            modifier = Modifier
+                                .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                .clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(liveConfig.updateUrl))) }
+                                .padding(horizontal = 18.dp, vertical = 10.dp)
+                        ) { Text("دانلود نسخه جدید", color = Color(0xFF111111), fontWeight = FontWeight.Black) }
                     }
                 }
                 return@Box
@@ -344,7 +357,6 @@ fun KuroStreamApp() {
             if (detail != null) {
                 val isFav = favorites.any { it.url == detail.url }
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // هدر جزئیات به سبک Neo-Brutalism
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -442,18 +454,19 @@ fun KuroStreamApp() {
                                     .padding(bottom = 8.dp)
                                     .neoSurface(palette.paper, palette.line, palette.shadow, 3.dp, 2.5.dp)
                                     .clickable {
-                                        if (authToken.isBlank()) {
-                                            openAuth()
-                                            return@clickable
-                                        }
-                                        scope.launch {
-                                            AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
-                                            refreshCloudLibrary(authToken)
+                                        if (authToken.isNotBlank()) {
+                                            scope.launch {
+                                                AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
+                                                refreshCloudLibrary(authToken)
+                                            }
                                         }
                                         val intent = Intent(ctx, PlayerActivity::class.java).apply {
                                             putExtra("ep_url", ep.url)
                                             putExtra("title", "${detail.title} Ep ${ep.number}")
+                                            putExtra("anime_title", detail.title)
+                                            putExtra("episode_num", ep.number)
                                             putExtra("subtitles_enabled", liveConfig.subtitlesEnabled)
+                                            putExtra("default_engine", liveConfig.defaultTranslator)
                                         }
                                         ctx.startActivity(intent)
                                     }
@@ -488,7 +501,6 @@ fun KuroStreamApp() {
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // هدر بالای ثابت دقیقاً مطابق قالب Neo-Brutalism
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -497,7 +509,6 @@ fun KuroStreamApp() {
                             .border(2.5.dp, palette.line),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // لوگوی زرد با باکس مشکی
                         Row(
                             modifier = Modifier
                                 .fillMaxHeight()
@@ -529,7 +540,6 @@ fun KuroStreamApp() {
                             )
                         }
 
-                        // برچسب صورتی وضعیت
                         Box(
                             modifier = Modifier
                                 .neoSurface(palette.pink, palette.line, palette.shadow, 2.dp, 2.dp)
@@ -545,7 +555,6 @@ fun KuroStreamApp() {
                         }
                         Spacer(Modifier.width(6.dp))
 
-                        // دکمه آبی پخش سریع / بروزرسانی
                         Box(
                             modifier = Modifier
                                 .padding(end = 8.dp)
@@ -557,10 +566,8 @@ fun KuroStreamApp() {
                         }
                     }
 
-                    // محتوای صفحه فعال
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (activeTab) {
-                            // خانه (Home)
                             2 -> {
                                 when {
                                     homeLoading -> {
@@ -595,7 +602,6 @@ fun KuroStreamApp() {
                                             NeoSectionHeader("خانه", palette.accent, Color(0xFF111111), palette)
                                             Spacer(Modifier.height(14.dp))
 
-                                            // ۴ کاشی رنگی دسترسی سریع (دقیقاً مشابه grid2 قالب Neo-Brutalism)
                                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                                 NeoQuickTile(
                                                     icon = "▶_",
@@ -609,7 +615,7 @@ fun KuroStreamApp() {
                                                 NeoQuickTile(
                                                     icon = "⌕",
                                                     title = "جستجو و فیلتر",
-                                                    sub = "ژانر · سال · وضعیت",
+                                                    sub = "ژانر · قدیمی‌ها · وضعیت",
                                                     bg = palette.accent,
                                                     fg = Color(0xFF111111),
                                                     palette = palette,
@@ -630,7 +636,7 @@ fun KuroStreamApp() {
                                                 NeoQuickTile(
                                                     icon = "⚙",
                                                     title = "شخصی‌سازی",
-                                                    sub = "رنگ · حالت شب · زیرنویس",
+                                                    sub = "رنگ · حالت شب · مترجم",
                                                     bg = palette.pink,
                                                     fg = Color(0xFF111111),
                                                     palette = palette,
@@ -640,7 +646,6 @@ fun KuroStreamApp() {
 
                                             Spacer(Modifier.height(16.dp))
 
-                                            // کارت آمار کاربر با نوار هاشورخورده (مشابه بخش Today قالب)
                                             Column(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -666,13 +671,14 @@ fun KuroStreamApp() {
                                             NeoCarouselSection("جدیدترین‌ها", palette.yellow, Color(0xFF111111), homeCatalog.seasonal, palette) { openAnime(it) }
                                             Spacer(Modifier.height(18.dp))
                                             NeoCarouselSection("محبوب‌ترین‌ها", palette.pink, Color(0xFF111111), homeCatalog.popular, palette) { openAnime(it) }
+                                            Spacer(Modifier.height(18.dp))
+                                            NeoCarouselSection("آرشیو کلاسیک و قدیمی‌ها", palette.green, Color(0xFF111111), homeCatalog.classics, palette) { openAnime(it) }
                                             Spacer(Modifier.height(10.dp))
                                         }
                                     }
                                 }
                             }
 
-                            // جستجو و فیلتر (Search)
                             1 -> {
                                 if (advancedSearchMode) {
                                     Column(
@@ -691,7 +697,7 @@ fun KuroStreamApp() {
                                             ) { Text("بازگشت", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 12.sp) }
                                         }
                                         Spacer(Modifier.height(14.dp))
-                                        NeoSearchBox(searchQuery, { searchQuery = it }, "عنوان انیمه ...", palette) { executeSearch() }
+                                        NeoSearchBox(searchQuery, { searchQuery = it }, "عنوان انیمه ...", palette) { executeSearch(1, false) }
                                         Spacer(Modifier.height(12.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             NeoDropdownCard(
@@ -732,7 +738,7 @@ fun KuroStreamApp() {
                                                 modifier = Modifier
                                                     .weight(1.5f)
                                                     .neoSurface(palette.accent, palette.line, palette.shadow, 4.dp, 2.5.dp)
-                                                    .clickable { executeSearch() }
+                                                    .clickable { executeSearch(1, false) }
                                                     .padding(vertical = 12.dp),
                                                 contentAlignment = Alignment.Center
                                             ) { Text("اعمال فیلتر", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 14.sp) }
@@ -755,7 +761,7 @@ fun KuroStreamApp() {
                                 } else {
                                     Column(modifier = Modifier.fillMaxSize().padding(palette.pad)) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                            NeoSectionHeader("جستجو", palette.pink, Color(0xFF111111), palette)
+                                            NeoSectionHeader("جستجو و آرشیو", palette.pink, Color(0xFF111111), palette)
                                             Box(
                                                 modifier = Modifier
                                                     .neoSurface(palette.yellow, palette.line, palette.shadow, 3.dp, 2.dp)
@@ -764,9 +770,9 @@ fun KuroStreamApp() {
                                             ) { Text("فیلتر پیشرفته ⚙", color = Color(0xFF111111), fontWeight = FontWeight.Black, fontSize = 12.sp) }
                                         }
                                         Spacer(Modifier.height(12.dp))
-                                        NeoSearchBox(searchQuery, { searchQuery = it }, "نام انیمه را بنویسید...", palette) { executeSearch() }
+                                        NeoSearchBox(searchQuery, { searchQuery = it }, "نام انیمه را بنویسید...", palette) { executeSearch(1, false) }
                                         Spacer(Modifier.height(14.dp))
-                                        if (loading) {
+                                        if (loading && searchResults.isEmpty()) {
                                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = palette.accent) }
                                         } else if (searchEmptyMsg != null) {
                                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -779,23 +785,37 @@ fun KuroStreamApp() {
                                                 columns = GridCells.Fixed(2),
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                                                modifier = Modifier.fillMaxSize()
+                                                modifier = Modifier.weight(1f)
                                             ) {
                                                 items(searchResults) { anime ->
                                                     NeoAnimeCard(anime, palette, Modifier.fillMaxWidth()) { openAnime(anime) }
                                                 }
+                                            }
+                                            Spacer(Modifier.height(8.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                                    .clickable(enabled = !loading) { executeSearch(currentPage + 1, true) }
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    if (loading) "در حال بارگذاری..." else "بارگذاری بیشتر (صفحه ${currentPage + 1})",
+                                                    color = Color(0xFF111111),
+                                                    fontWeight = FontWeight.Black,
+                                                    fontSize = 13.sp
+                                                )
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            // لیست من (My List)
                             3 -> {
                                 Column(modifier = Modifier.fillMaxSize().padding(palette.pad)) {
                                     NeoSectionHeader("لیست من", palette.green, Color(0xFF111111), palette)
                                     Spacer(Modifier.height(12.dp))
-                                    // تب‌بندی مربعی مشابه .seg قالب
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -868,7 +888,6 @@ fun KuroStreamApp() {
                                 }
                             }
 
-                            // پروفایل (Profile)
                             0 -> {
                                 Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(palette.pad)) {
                                     NeoSectionHeader("حساب کاربری", palette.cobalt, Color.White, palette)
@@ -891,7 +910,7 @@ fun KuroStreamApp() {
                                         }
                                         Spacer(Modifier.height(10.dp))
                                         Text(userProfile?.email?.substringBefore("@") ?: "کاربر مهمان", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
-                                        Text(userProfile?.email ?: "برای ذخیره لیست و تماشا وارد شوید", color = palette.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(userProfile?.email ?: "برای ذخیره ابری لیست و تاریخچه وارد شوید", color = palette.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                                         Spacer(Modifier.height(12.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Box(modifier = Modifier.background(if (userProfile != null) palette.green else palette.pink).border(2.dp, palette.line).padding(horizontal = 10.dp, vertical = 4.dp)) {
@@ -927,13 +946,11 @@ fun KuroStreamApp() {
                                 }
                             }
 
-                            // تنظیمات کامل مطابق قالب Neo-Brutalism (Settings)
                             4 -> {
                                 Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(palette.pad)) {
                                     NeoSectionHeader("تنظیمات", palette.yellow, Color(0xFF111111), palette)
                                     Spacer(Modifier.height(14.dp))
 
-                                    // کارت ظاهر
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1011,19 +1028,18 @@ fun KuroStreamApp() {
 
                                     Spacer(Modifier.height(14.dp))
 
-                                    // کارت تنظیمات پلیر و زیرنویس
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .neoSurface(palette.paper, palette.line, palette.shadow, 5.dp, 2.5.dp)
                                             .padding(palette.pad)
                                     ) {
-                                        Text("پخش‌کننده و زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp)
+                                        Text("زیرنویس فارسی سینک‌شده و موتور ترجمه", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp)
                                         Spacer(Modifier.height(12.dp))
                                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text("ترجمه زنده زیرنویس انگلیسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
-                                                Text("خواندن خودکار متن ویدیو و نمایش فارسی", color = palette.muted, fontSize = 11.5.sp)
+                                                Text("دریافت خودکار زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
+                                                Text("سینک ۱۰۰٪ بدون تاخیر OCR", color = palette.muted, fontSize = 11.5.sp)
                                             }
                                             NeoSwitch(checked = autoFaSub, onCheckedChange = {
                                                 autoFaSub = it
@@ -1031,15 +1047,28 @@ fun KuroStreamApp() {
                                             }, palette = palette)
                                         }
                                         Box(modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth().height(2.5.dp).background(palette.line))
-                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text("موتور هوش مصنوعی محاوره‌ای (رایگان)", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
-                                                Text("ترجمه گفتاری طبیعی با پشتیبان خودکار", color = palette.muted, fontSize = 11.5.sp)
+                                        Text("انتخاب موتور مترجم پیش‌فرض:", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 13.5.sp)
+                                        Spacer(Modifier.height(8.dp))
+                                        SubtitleTranslator.ENGINES.forEach { (key, label) ->
+                                            val on = subEngine == key
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(bottom = 6.dp)
+                                                    .neoSurface(if (on) palette.accent else palette.paper, palette.line, palette.shadow, 2.dp, 2.dp)
+                                                    .clickable {
+                                                        subEngine = key
+                                                        prefs.edit().putString("sub_engine", key).apply()
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                                            ) {
+                                                Text(
+                                                    if (on) "✓  $label" else label,
+                                                    color = if (on) Color(0xFF111111) else palette.ink,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.5.sp
+                                                )
                                             }
-                                            NeoSwitch(checked = useLlmSub, onCheckedChange = {
-                                                useLlmSub = it
-                                                prefs.edit().putBoolean("use_llm_sub", it).apply()
-                                            }, palette = palette)
                                         }
                                     }
                                     Spacer(Modifier.height(14.dp))
@@ -1048,7 +1077,6 @@ fun KuroStreamApp() {
                         }
                     }
 
-                    // نوار پایین ثابت (دقیقاً مطابق nav قالب Neo-Brutalism)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1078,7 +1106,6 @@ fun KuroStreamApp() {
                 }
             }
 
-            // شیت «بیشتر» دقیقاً مطابق .sheet قالب Neo-Brutalism
             if (showMoreSheet) {
                 Box(
                     modifier = Modifier
