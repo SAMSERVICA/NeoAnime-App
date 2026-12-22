@@ -89,7 +89,12 @@ class PlayerActivity : ComponentActivity() {
     // سیستم ترجمه زنده از روی ویدیو (OCR + 5 موتور + Gemini پنل)
     @Volatile private var persianSubEnabled = true
     @Volatile private var selectedEngine = "auto"
-    @Volatile private var activeEngineStatus = "مترجم زنده آماده است ✓"
+    @Volatile private var activeEngineStatus = "در حال جستجوی زیرنویس سینک‌شده..."
+    @Volatile private var syncedCues: List<SubtitleCue> = emptyList()
+    @Volatile private var interceptedSubUrl: String? = null
+    @Volatile private var subOffsetMs: Long = 0L
+    private val syncedFetchStarted = AtomicBoolean(false)
+    private var syncedFetchJob: Job? = null
 
     @Volatile private var capturedStreamUrl: String? = null
     @Volatile private var capturedReferer: String? = null
@@ -135,10 +140,58 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private val syncedSubTicker = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed) {
+                val cues = syncedCues
+                if (persianSubEnabled && cues.isNotEmpty()) {
+                    val posMs: Long = when {
+                        playerViewRef?.visibility == View.VISIBLE && exoPlayer != null -> exoPlayer?.currentPosition ?: -1L
+                        mpTextureViewRef?.visibility == View.VISIBLE && mpPrepared && mediaPlayer != null -> (mediaPlayer?.currentPosition ?: -1).toLong()
+                        else -> -1L
+                    }
+                    if (posMs >= 0L) {
+                        val adj = posMs + subOffsetMs
+                        val active = cues.firstOrNull { adj >= it.startMs && adj <= it.endMs }
+                        if (active != null) {
+                            showLivePersianSub(active.text)
+                        } else {
+                            liveSubBoxRef?.visibility = View.GONE
+                        }
+                    }
+                }
+                mainHandler.postDelayed(this, 100)
+            }
+        }
+    }
+
+    private fun startSyncedSubtitleLoad(subUrlOverride: String? = null, forceReload: Boolean = false) {
+        if (!forceReload && !syncedFetchStarted.compareAndSet(false, true)) return
+        val animeTitle = intent.getStringExtra("anime_title") ?: intent.getStringExtra("title") ?: ""
+        val epNum = intent.getStringExtra("episode_num") ?: "1"
+        val eng = selectedEngine
+        val targetSubUrl = subUrlOverride ?: interceptedSubUrl ?: AnimeScraper.lastResolvedSubUrl
+        syncedFetchJob?.cancel()
+        syncedFetchJob = lifecycleScope.launch(Dispatchers.IO) {
+            val (cues, used) = SubtitleTranslator.fetchSyncedPersianCues(animeTitle, epNum, targetSubUrl, eng)
+            if (cues.isNotEmpty()) {
+                syncedCues = cues
+                activeEngineStatus = "زیرنویس سینک دقیق (${cues.size} خط · ${SubtitleTranslator.engineLabel(used.substringAfter(":"))}) ✓"
+                withContext(Dispatchers.Main) {
+                    mainHandler.removeCallbacks(syncedSubTicker)
+                    mainHandler.post(syncedSubTicker)
+                }
+            } else {
+                activeEngineStatus = "حالت پشتیبان OCR (${SubtitleTranslator.engineLabel(eng)})"
+            }
+        }
+    }
+
     private val liveOcrTicker = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
-                if (persianSubEnabled) {
+                // فقط زمانی که زیرنویس سینک‌شده موجود نباشد از OCR پشتیبان استفاده کن
+                if (persianSubEnabled && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
                 mainHandler.postDelayed(this, 250)
@@ -423,8 +476,10 @@ class PlayerActivity : ComponentActivity() {
                     getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE).edit().putString("sub_engine", key).apply()
                     persianSubEnabled = true
                     lastOcrNorm = ""
-                    activeEngineStatus = "موتور انتخابی: $label ✓"
+                    syncedCues = emptyList()
+                    activeEngineStatus = "در حال بارگذاری با $label..."
                     updateSubToggleUi()
+                    startSyncedSubtitleLoad(forceReload = true)
                     Toast.makeText(this@PlayerActivity, "مترجم روی $label تنظیم شد", Toast.LENGTH_SHORT).show()
                     dialog.dismiss()
                 }
@@ -453,6 +508,39 @@ class PlayerActivity : ComponentActivity() {
                 dialog.dismiss()
             }
         }
+        val syncRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val offsetLabel = TextView(this).apply {
+            text = "تنظیم زمان: ${subOffsetMs / 1000f}s"
+            setTextColor(Color.parseColor("#FFD02E"))
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        fun offsetBtn(txt: String, delta: Long): TextView = TextView(this).apply {
+            text = txt
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#33FFFFFF"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener {
+                subOffsetMs = if (delta == 0L) 0L else subOffsetMs + delta
+                offsetLabel.text = "تنظیم زمان: ${subOffsetMs / 1000f}s"
+            }
+        }
+        syncRow.addView(offsetBtn("-0.5s", -500L))
+        syncRow.addView(offsetLabel)
+        syncRow.addView(offsetBtn("+0.5s", 500L))
+        box.addView(syncRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
         box.addView(toggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6)
         })
@@ -1119,8 +1207,12 @@ class PlayerActivity : ComponentActivity() {
                 loadingOverlay.visibility = View.GONE
                 liveSubBoxRef?.bringToFront()
                 topBarRef?.bringToFront()
+                mainHandler.removeCallbacks(syncedSubTicker)
+                mainHandler.post(syncedSubTicker)
+                startSyncedSubtitleLoad()
                 mainHandler.removeCallbacks(liveOcrTicker)
-                mainHandler.postDelayed(liveOcrTicker, 350)
+        mainHandler.removeCallbacks(syncedSubTicker)
+                mainHandler.postDelayed(liveOcrTicker, 400)
             }
         }
 
@@ -1143,6 +1235,12 @@ class PlayerActivity : ComponentActivity() {
                 val low = u.lowercase()
                 if (adDomains.any { low.contains(it) }) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                if ((low.contains(".vtt") || low.contains(".srt")) && !low.contains("thumb") && !low.contains("sprite")) {
+                    if (interceptedSubUrl == null) {
+                        interceptedSubUrl = u
+                        startSyncedSubtitleLoad(subUrlOverride = u, forceReload = true)
+                    }
                 }
                 val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts") && !low.contains("ads")
                 if (isVideoStream && streamCaptured.compareAndSet(false, true)) {
@@ -1175,6 +1273,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         mainHandler.removeCallbacks(liveOcrTicker)
+        mainHandler.removeCallbacks(syncedSubTicker)
         super.onPause()
     }
 
@@ -1182,6 +1281,8 @@ class PlayerActivity : ComponentActivity() {
         super.onResume()
         if (streamCaptured.get()) {
             mainHandler.removeCallbacks(liveOcrTicker)
+        mainHandler.removeCallbacks(syncedSubTicker)
+            mainHandler.post(syncedSubTicker)
             mainHandler.postDelayed(liveOcrTicker, 250)
         }
     }

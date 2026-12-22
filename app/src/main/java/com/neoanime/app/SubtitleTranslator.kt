@@ -9,6 +9,8 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+data class SubtitleCue(val startMs: Long, val endMs: Long, val text: String)
+
 object SubtitleTranslator {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val fastHttp = OkHttpClient.Builder()
@@ -31,6 +33,49 @@ object SubtitleTranslator {
 
     fun engineLabel(key: String): String {
         return ENGINES.firstOrNull { it.first == key }?.second ?: "خودکار"
+    }
+
+    private val batchHttp = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    // دریافت و ترجمه دسته‌ای زیرنویس اصلی قسمت (VTT/SRT/ASS) با سینک دقیق 0ms
+    fun fetchSyncedPersianCues(
+        animeTitle: String,
+        episodeNum: String,
+        subUrl: String?,
+        engine: String = "auto"
+    ): Pair<List<SubtitleCue>, String> {
+        return try {
+            val body = JSONObject()
+                .put("anime_title", animeTitle)
+                .put("episode_num", episodeNum)
+                .put("sub_url", subUrl ?: "")
+                .put("engine", engine)
+            val req = Request.Builder()
+                .url("${RemoteConfig.panelBaseUrl()}/api/subtitles/fetch-and-translate")
+                .post(body.toString().toRequestBody(JSON_MEDIA))
+                .header("User-Agent", AnimeScraper.UA)
+                .build()
+            batchHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList<SubtitleCue>() to "http_${resp.code}"
+                val obj = JSONObject(resp.body?.string() ?: "{}")
+                val arr = obj.optJSONArray("cues") ?: return emptyList<SubtitleCue>() to "empty"
+                val out = ArrayList<SubtitleCue>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val t = o.optString("t", "").trim()
+                    if (t.isNotBlank()) {
+                        out.add(SubtitleCue(o.optLong("s", 0L), o.optLong("e", 0L), t))
+                    }
+                }
+                out to obj.optString("engine", engine)
+            }
+        } catch (_: Exception) {
+            emptyList<SubtitleCue>() to "error"
+        }
     }
 
     // ترجمه فوری (~200ms) برای جلوگیری از عقب‌ماندگی زیرنویس هنگام کار با جمینای

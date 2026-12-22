@@ -48,11 +48,184 @@ object AnimeScraper {
         .followRedirects(true)
         .build()
 
+    private const val ALLANIME_API = "https://api.allanime.day/api"
+    private const val ALLANIME_REF = "https://allmanga.to"
+
+    @Volatile
+    var lastResolvedSubUrl: String? = null
+
     @Volatile
     private var liveSources: List<String> = listOf(
         "https://gogoanimetv.at",
-        "https://9anime.net.za"
+        "https://9anime.net.za",
+        "https://gotaku.to"
     )
+
+    private fun allAnimeGql(query: String, variables: org.json.JSONObject): org.json.JSONObject? {
+        return try {
+            val qEnc = URLEncoder.encode(query, "UTF-8")
+            val vEnc = URLEncoder.encode(variables.toString(), "UTF-8")
+            val url = "$ALLANIME_API?variables=$vEnc&query=$qEnc"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Referer", ALLANIME_REF)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                org.json.JSONObject(resp.body?.string() ?: "{}")
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun decodeAllAnimeUrl(enc: String): String {
+        if (!enc.startsWith("--")) return enc
+        val hex = enc.substring(2)
+        val sb = StringBuilder()
+        var i = 0
+        while (i + 1 < hex.length) {
+            val v = hex.substring(i, i + 2).toIntOrNull(16) ?: break
+            sb.append((v xor 0x38).toChar())
+            i += 2
+        }
+        return sb.toString()
+    }
+
+    private fun searchAllAnime(query: String, page: Int = 1, limit: Int = 24, sortBy: String = ""): List<AnimeItem> {
+        val gql = "query(\$search: SearchInput \$limit: Int \$page: Int \$translationType: VaildTranslationTypeEnumType \$countryOrigin: VaildCountryOriginEnumType) { shows(search: \$search limit: \$limit page: \$page translationType: \$translationType countryOrigin: \$countryOrigin) { edges { _id name englishName thumbnail availableEpisodes score season } } }"
+        val searchObj = org.json.JSONObject()
+            .put("allowAdult", false)
+            .put("allowUnknown", false)
+        if (query.isNotBlank()) searchObj.put("query", query.trim())
+        if (sortBy.isNotBlank()) searchObj.put("sortBy", sortBy)
+        val vars = org.json.JSONObject()
+            .put("search", searchObj)
+            .put("limit", limit)
+            .put("page", page.coerceAtLeast(1))
+            .put("translationType", "sub")
+            .put("countryOrigin", "ALL")
+        val root = allAnimeGql(gql, vars) ?: return emptyList()
+        val edges = root.optJSONObject("data")?.optJSONObject("shows")?.optJSONArray("edges") ?: return emptyList()
+        val out = ArrayList<AnimeItem>()
+        for (i in 0 until edges.length()) {
+            val o = edges.optJSONObject(i) ?: continue
+            val id = o.optString("_id", "").trim()
+            if (id.isBlank()) continue
+            val name = o.optString("englishName", "").takeIf { it.isNotBlank() && it != "null" }
+                ?: o.optString("name", "").trim()
+            if (name.isBlank()) continue
+            var thumb = o.optString("thumbnail", "").trim()
+            if (thumb.startsWith("//")) thumb = "https:$thumb"
+            if (!thumb.startsWith("http")) continue
+            val epsSub = o.optJSONObject("availableEpisodes")?.optInt("sub", 0) ?: 0
+            val year = o.optJSONObject("season")?.optInt("year", 0)?.takeIf { it > 1950 }?.toString() ?: ""
+            val score = o.optDouble("score", 0.0).takeIf { !it.isNaN() && it > 0.0 }?.toString() ?: ""
+            out.add(
+                AnimeItem(
+                    url = "allanime://$id",
+                    title = name,
+                    poster = thumb,
+                    score = score,
+                    episodesCount = if (epsSub > 0) "EP $epsSub" else "",
+                    year = year
+                )
+            )
+        }
+        return out
+    }
+
+    private fun getAllAnimeDetail(showId: String, fallback: AnimeItem): AnimeDetail {
+        val gql = "query(\$showId: String!) { show(_id: \$showId) { _id name englishName thumbnail description score season availableEpisodesDetail } }"
+        val root = allAnimeGql(gql, org.json.JSONObject().put("showId", showId))
+        val s = root?.optJSONObject("data")?.optJSONObject("show")
+        val title = s?.optString("englishName", "")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: s?.optString("name", "")?.takeIf { it.isNotBlank() }
+            ?: fallback.title
+        val desc = s?.optString("description", "")?.replace(Regex("<[^>]+>"), "")?.trim()?.take(500)
+            ?: fallback.synopsis
+        val epsArr = s?.optJSONObject("availableEpisodesDetail")?.optJSONArray("sub")
+        val eps = ArrayList<EpisodeItem>()
+        if (epsArr != null) {
+            for (i in 0 until epsArr.length()) {
+                val epNum = epsArr.optString(i, "").trim()
+                if (epNum.isNotBlank()) {
+                    eps.add(EpisodeItem("allanime-ep://$showId/$epNum", epNum, ""))
+                }
+            }
+        }
+        val sortedEps = eps.sortedBy { it.number.toFloatOrNull() ?: 9999f }
+        return AnimeDetail(
+            url = "allanime://$showId",
+            title = title,
+            poster = fallback.poster,
+            description = desc.ifBlank { "برای تماشا روی شماره قسمت مورد نظر بزنید." },
+            score = fallback.score,
+            year = fallback.year,
+            episodes = sortedEps
+        )
+    }
+
+    private fun resolveAllAnimeEpisode(epUri: String): Triple<String?, String, String> {
+        lastResolvedSubUrl = null
+        val parts = epUri.removePrefix("allanime-ep://").split("/", limit = 2)
+        if (parts.size < 2) return Triple(null, epUri, ALLANIME_REF)
+        val showId = parts[0]
+        val epNum = parts[1]
+        val gql = "query(\$showId: String!, \$translationType: VaildTranslationTypeEnumType!, \$episodeString: String!) { episode(showId: \$showId translationType: \$translationType episodeString: \$episodeString) { episodeString sourceUrls } }"
+        val vars = org.json.JSONObject()
+            .put("showId", showId)
+            .put("translationType", "sub")
+            .put("episodeString", epNum)
+        val root = allAnimeGql(gql, vars) ?: return Triple(null, epUri, ALLANIME_REF)
+        val srcs = root.optJSONObject("data")?.optJSONObject("episode")?.optJSONArray("sourceUrls")
+            ?: return Triple(null, epUri, ALLANIME_REF)
+
+        var fallbackEmbed: String? = null
+        for (i in 0 until srcs.length()) {
+            val item = srcs.optJSONObject(i) ?: continue
+            val rawUrl = item.optString("sourceUrl", "").trim()
+            if (rawUrl.isBlank()) continue
+            val decoded = decodeAllAnimeUrl(rawUrl)
+            if (decoded.startsWith("/apivtwo/clock")) {
+                val jsonUrl = "https://allanime.day" + decoded.replace("/clock?", "/clock.json?").replace(Regex("/clock$"), "/clock.json")
+                try {
+                    val body = fetchText(jsonUrl, ALLANIME_REF)
+                    val obj = org.json.JSONObject(body)
+                    val links = obj.optJSONArray("links") ?: continue
+                    for (j in 0 until links.length()) {
+                        val lk = links.optJSONObject(j) ?: continue
+                        val streamUrl = lk.optString("link", "").trim()
+                        if (!streamUrl.startsWith("http")) continue
+                        val subs = lk.optJSONArray("subtitles")
+                        if (subs != null) {
+                            for (k in 0 until subs.length()) {
+                                val so = subs.optJSONObject(k) ?: continue
+                                val lang = so.optString("lang", "").lowercase()
+                                val su = so.optString("src", "").trim()
+                                if (su.startsWith("http") && (lang.contains("en") || lang.isBlank() || lang.contains("fa"))) {
+                                    lastResolvedSubUrl = su
+                                    break
+                                }
+                            }
+                        }
+                        if (streamUrl.contains(".m3u8", true) || streamUrl.contains(".mp4", true) || lk.optBoolean("hls", false) || lk.optBoolean("mp4", false)) {
+                            return Triple(streamUrl, streamUrl, ALLANIME_REF)
+                        }
+                        if (fallbackEmbed == null) fallbackEmbed = streamUrl
+                    }
+                } catch (_: Exception) {
+                }
+            } else if (decoded.startsWith("http")) {
+                if (decoded.contains(".m3u8", true) || decoded.contains(".mp4", true)) {
+                    return Triple(decoded, decoded, ALLANIME_REF)
+                }
+                if (fallbackEmbed == null) fallbackEmbed = decoded
+            }
+        }
+        return Triple(null, fallbackEmbed ?: epUri, ALLANIME_REF)
+    }
 
     fun updateSources(newSources: List<String>) {
         val clean = newSources.map { it.trim().trimEnd('/') }.filter { it.startsWith("http") }
@@ -179,7 +352,8 @@ object AnimeScraper {
                     parseSiteCards(fetchText("$base/anime/?order=popular", "$base/"), base)
                 } catch (_: Exception) { ongoing.reversed() }
                 val classics = try {
-                    parseSiteCards(fetchText("$base/anime/?status=completed&order=popular&page=3", "$base/"), base)
+                    val aa = searchAllAnime("", page = 2, limit = 15, sortBy = "Top")
+                    if (aa.isNotEmpty()) aa else parseSiteCards(fetchText("$base/anime/?status=completed&order=popular&page=3", "$base/"), base)
                 } catch (_: Exception) { popular.reversed() }
 
                 val baseList = ongoing
@@ -217,6 +391,15 @@ object AnimeScraper {
 
         if (qTrim.isNotBlank() && genreName.isBlank() && status.isBlank() && type.isBlank()) {
             val found = LinkedHashMap<String, AnimeItem>()
+            // 1. جستجوی آرشیو کامل (انیمه‌های ۱۹۸۰ تا ۲۰۲۶ شامل ۲۰۰۵، ۲۰۰۶، ۲۰۰۷ و...) از AllAnime
+            try {
+                searchAllAnime(qTrim, page = page, limit = 24).forEach { c ->
+                    val k = c.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                    if (!found.containsKey(k)) found[k] = c
+                }
+            } catch (_: Exception) {
+            }
+            // 2. ادغام نتایج سایت‌های پشتیبان (GogoAnime / 9Anime / GoTaku)
             for (base in liveSources) {
                 try {
                     val path = if (page <= 1) "/?s=$qEnc" else "/page/$page/?s=$qEnc"
@@ -332,6 +515,9 @@ object AnimeScraper {
     }
 
     suspend fun getAnimeDetailWithEpisodes(item: AnimeItem): AnimeDetail = withContext(Dispatchers.IO) {
+        if (item.url.startsWith("allanime://")) {
+            return@withContext getAllAnimeDetail(item.url.removePrefix("allanime://"), item)
+        }
         val seriesUrl = toSeriesUrl(item.url)
         var desc = item.synopsis
         var eps: List<EpisodeItem> = emptyList()
@@ -368,6 +554,10 @@ object AnimeScraper {
     }
 
     suspend fun getEmbedAndDirectHints(epUrl: String): Triple<String?, String, String> = withContext(Dispatchers.IO) {
+        lastResolvedSubUrl = null
+        if (epUrl.startsWith("allanime-ep://")) {
+            return@withContext resolveAllAnimeEpisode(epUrl)
+        }
         var direct: String? = null
         var embedUrl = epUrl
         var bestReferer = epUrl
