@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
@@ -46,10 +47,15 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PlayerActivity : ComponentActivity() {
@@ -64,7 +70,7 @@ class PlayerActivity : ComponentActivity() {
     private var rootFrameRef: FrameLayout? = null
     private var topBarRef: LinearLayout? = null
     private var subToggleBtnRef: TextView? = null
-    private var syncedSubBoxRef: TextView? = null
+    private var liveSubBoxRef: TextView? = null
 
     private var mpControlsOverlay: LinearLayout? = null
     private var mpSeekBar: SeekBar? = null
@@ -73,27 +79,25 @@ class PlayerActivity : ComponentActivity() {
     private var mpPlayPauseBtn: TextView? = null
 
     private val streamCaptured = AtomicBoolean(false)
+    private val ocrBusy = AtomicBoolean(false)
     @Volatile private var mpPrepared = false
     private var isUserSeeking = false
     private var activePlayerMode = 0
 
-    // سیستم زیرنویس سینک‌شده (5 موتور + خودکار + بدون تاخیر OCR)
+    // سیستم ترجمه زنده از روی ویدیو (OCR + 5 موتور + Gemini پنل)
     @Volatile private var persianSubEnabled = true
     @Volatile private var selectedEngine = "auto"
-    @Volatile private var syncedCues: List<SubtitleTranslator.TimedCue> = emptyList()
-    @Volatile private var subSyncOffsetMs = 0L
-    @Volatile private var subStatusText = "در حال دریافت زیرنویس..."
-    private var lastSubText = ""
+    @Volatile private var activeEngineStatus = "مترجم زنده آماده است ✓"
 
     @Volatile private var capturedStreamUrl: String? = null
     @Volatile private var capturedReferer: String? = null
     @Volatile private var capturedOrigin: String? = null
-    @Volatile private var capturedSubtitleUrl: String? = null
     @Volatile private var currentEmbedUrl: String? = null
 
-    private var currentAnimeTitle = ""
-    private var currentEpisodeNum = "1"
-    private var currentEpUrl = ""
+    private var textRecognizer: TextRecognizer? = null
+    private val liveTransCache = ConcurrentHashMap<String, String>()
+    @Volatile private var lastOcrNorm = ""
+    private var emptyOcrTicks = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val adDomains = listOf(
@@ -127,11 +131,13 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private val syncedSubTicker = object : Runnable {
+    private val liveOcrTicker = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
-                updateSubOverlay()
-                mainHandler.postDelayed(this, 150)
+                if (persianSubEnabled) {
+                    captureAndTranslateFrame()
+                }
+                mainHandler.postDelayed(this, 450)
             }
         }
     }
@@ -160,47 +166,116 @@ class PlayerActivity : ComponentActivity() {
         false
     }
 
-    private fun getActivePosMs(): Long = when {
-        playerViewRef?.visibility == View.VISIBLE && exoPlayer != null -> exoPlayer?.currentPosition ?: -1L
-        mpTextureViewRef?.visibility == View.VISIBLE && mpPrepared && mediaPlayer != null -> try {
-            mediaPlayer?.currentPosition?.toLong() ?: -1L
-        } catch (_: Exception) { -1L }
-        else -> -1L
+    private fun isSimilar(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (a.isEmpty() || b.isEmpty()) return false
+        val maxLen = maxOf(a.length, b.length)
+        if (kotlin.math.abs(a.length - b.length) > maxLen * 0.32) return false
+        val aWords = a.split(" ").filter { it.length >= 2 }.toSet()
+        val bWords = b.split(" ").filter { it.length >= 2 }.toSet()
+        if (aWords.isEmpty() || bWords.isEmpty()) return a == b
+        val common = aWords.intersect(bWords).size
+        return common.toFloat() / maxOf(aWords.size, bWords.size) >= 0.80f
     }
 
-    private fun updateSubOverlay() {
-        val box = syncedSubBoxRef ?: return
-        val cues = syncedCues
-        if (!persianSubEnabled || cues.isEmpty()) {
-            if (box.visibility == View.VISIBLE) {
-                box.visibility = View.GONE
-                lastSubText = ""
-            }
+    private fun captureAndTranslateFrame() {
+        val pv = playerViewRef
+        val mpTv = mpTextureViewRef
+        val activeTv: TextureView? = when {
+            pv?.visibility == View.VISIBLE && exoPlayer?.isPlaying == true -> pv.videoSurfaceView as? TextureView
+            mpTv?.visibility == View.VISIBLE && mpPrepared && mediaPlayer?.isPlaying == true -> mpTv
+            else -> null
+        }
+        if (activeTv == null || !activeTv.isAvailable) return
+        if (!ocrBusy.compareAndSet(false, true)) return
+
+        val full: Bitmap? = try {
+            activeTv.getBitmap(640, 360)
+        } catch (_: Exception) {
+            null
+        }
+        if (full == null || full.width < 32 || full.height < 32) {
+            ocrBusy.set(false)
             return
         }
-        val pos = getActivePosMs()
-        if (pos < 0L) return
-        val t = pos + subSyncOffsetMs
-        val activeLines = ArrayList<String>(2)
-        for (cue in cues) {
-            if (cue.startMs > t) break
-            if (t in cue.startMs..cue.endMs) {
-                activeLines.add(cue.text)
-                if (activeLines.size >= 2) break
-            }
+
+        val cropTop = (full.height * 0.68f).toInt().coerceIn(0, full.height - 16)
+        val cropHeight = (full.height - cropTop).coerceAtLeast(16)
+        val cropped: Bitmap = try {
+            Bitmap.createBitmap(full, 0, cropTop, full.width, cropHeight)
+        } catch (_: Exception) {
+            full.recycle()
+            ocrBusy.set(false)
+            return
         }
-        val nextText = activeLines.joinToString("\n")
-        if (nextText != lastSubText) {
-            lastSubText = nextText
-            if (nextText.isBlank()) {
-                box.visibility = View.GONE
-            } else {
-                box.text = "\u200F$nextText"
-                box.visibility = View.VISIBLE
-                box.bringToFront()
-                topBarRef?.bringToFront()
-            }
+        full.recycle()
+
+        val recognizer = textRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+            textRecognizer = it
         }
+        recognizer.process(InputImage.fromBitmap(cropped, 0))
+            .addOnSuccessListener { result ->
+                val rawLines = result.textBlocks
+                    .sortedBy { it.boundingBox?.top ?: 0 }
+                    .flatMap { it.lines }
+                    .map { it.text.trim() }
+                    .filter { it.isNotEmpty() }
+                val joined = rawLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+                val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
+
+                if (letterCount < 3) {
+                    emptyOcrTicks++
+                    if (emptyOcrTicks >= 2) {
+                        lastOcrNorm = ""
+                        liveSubBoxRef?.visibility = View.GONE
+                    }
+                    return@addOnSuccessListener
+                }
+
+                emptyOcrTicks = 0
+                val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
+                if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) return@addOnSuccessListener
+
+                lastOcrNorm = norm
+                val engSnapshot = selectedEngine
+                val cacheKey = "$engSnapshot:$norm"
+                val cached = liveTransCache[cacheKey]
+                if (cached != null) {
+                    showLivePersianSub(cached)
+                    return@addOnSuccessListener
+                }
+
+                val targetNorm = norm
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val (fa, usedEng) = SubtitleTranslator.translateLiveLine(joined, engSnapshot)
+                    if (fa.isNotBlank()) {
+                        if (liveTransCache.size > 500) liveTransCache.clear()
+                        liveTransCache[cacheKey] = fa
+                        activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(usedEng.substringAfter(":"))} ✓"
+                        withContext(Dispatchers.Main) {
+                            if (persianSubEnabled && lastOcrNorm == targetNorm) {
+                                showLivePersianSub(fa)
+                            }
+                        }
+                    }
+                }
+            }
+            .addOnCompleteListener {
+                cropped.recycle()
+                ocrBusy.set(false)
+            }
+    }
+
+    private fun showLivePersianSub(faText: String) {
+        val box = liveSubBoxRef ?: return
+        if (!persianSubEnabled) {
+            box.visibility = View.GONE
+            return
+        }
+        box.text = "\u200F$faText"
+        box.visibility = View.VISIBLE
+        box.bringToFront()
+        topBarRef?.bringToFront()
     }
 
     private fun styleTopButton(btn: TextView, bgHex: String) {
@@ -230,49 +305,17 @@ class PlayerActivity : ComponentActivity() {
     private fun updateSubToggleUi() {
         val btn = subToggleBtnRef ?: return
         if (persianSubEnabled) {
-            btn.text = if (syncedCues.isNotEmpty()) "زیرنویس فارسی ✓" else "زیرنویس فارسی"
+            btn.text = "مترجم فارسی ✓"
             styleTopButton(btn, "#D9228B4E")
         } else {
-            btn.text = "زیرنویس: خاموش"
+            btn.text = "مترجم: خاموش"
             styleTopButton(btn, "#B8141824")
-            syncedSubBoxRef?.visibility = View.GONE
-            lastSubText = ""
+            liveSubBoxRef?.visibility = View.GONE
+            lastOcrNorm = ""
         }
     }
 
-    private fun loadSyncedSubtitles(forceRefresh: Boolean = false) {
-        if (!persianSubEnabled && !forceRefresh) return
-        subStatusText = "در حال دریافت و ترجمه ($selectedEngine)..."
-        subToggleBtnRef?.text = "در حال ترجمه..."
-        lifecycleScope.launch(Dispatchers.IO) {
-            val res = SubtitleTranslator.fetchSyncedPersianSubtitles(
-                context = applicationContext,
-                animeTitle = currentAnimeTitle,
-                episodeStr = currentEpisodeNum,
-                directSubUrl = capturedSubtitleUrl,
-                referer = capturedReferer ?: currentEpUrl,
-                engine = selectedEngine,
-                forceRefresh = forceRefresh
-            )
-            withContext(Dispatchers.Main) {
-                if (isFinishing || isDestroyed) return@withContext
-                if (res != null && res.cues.isNotEmpty()) {
-                    syncedCues = res.cues
-                    subStatusText = res.sourceLabel
-                    updateSubToggleUi()
-                    Toast.makeText(this@PlayerActivity, res.sourceLabel, Toast.LENGTH_SHORT).show()
-                } else {
-                    subStatusText = "زیرنویس آماده برای این قسمت پیدا نشد"
-                    updateSubToggleUi()
-                    if (forceRefresh) {
-                        Toast.makeText(this@PlayerActivity, subStatusText, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        }
-    }
-
-    // منوی شیشه‌ای تنظیم زیرنویس، سینک لحظه‌ای و انتخاب دستی بین ۵ موتور ترجمه
+    // منوی شیشه‌ای انتخاب دستی بین ۵ موتور ترجمه (ترجمه زنده از روی ویدیو بدون نیاز به فایل زیرنویس)
     private fun showSubtitleGlassDialog() {
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -299,7 +342,7 @@ class PlayerActivity : ComponentActivity() {
             setPadding(dp(4), 0, dp(4), dp(6))
         }
         headerRow.addView(TextView(this).apply {
-            text = "زیرنویس و موتور ترجمه"
+            text = "مترجم زنده فارسی ویدیو"
             setTextColor(Color.WHITE)
             textSize = 13.5f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -315,63 +358,15 @@ class PlayerActivity : ComponentActivity() {
         box.addView(headerRow)
 
         box.addView(TextView(this).apply {
-            text = subStatusText
+            text = activeEngineStatus
             setTextColor(Color.parseColor("#FFD02E"))
             textSize = 11.5f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(8))
-        })
-
-        val syncLabel = TextView(this).apply {
-            text = "تنظیم سینک زمان: ${String.format("%.1f", subSyncOffsetMs / 1000.0)} ثانیه"
-            setTextColor(Color.parseColor("#D6DFEC"))
-            textSize = 11.5f
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(6))
-        }
-        box.addView(syncLabel)
-
-        val syncRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-        }
-        fun smallBtn(t: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = t
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#26FFFFFF"))
-                cornerRadius = dp(9).toFloat()
-                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
-            }
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
-        syncRow.addView(smallBtn("-0.5s") {
-            subSyncOffsetMs -= 500L
-            syncLabel.text = "تنظیم سینک زمان: ${String.format("%.1f", subSyncOffsetMs / 1000.0)} ثانیه"
-            updateSubOverlay()
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        syncRow.addView(smallBtn("0.0s") {
-            subSyncOffsetMs = 0L
-            syncLabel.text = "تنظیم سینک زمان: 0.0 ثانیه"
-            updateSubOverlay()
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply { rightMargin = dp(6) })
-        syncRow.addView(smallBtn("+0.5s") {
-            subSyncOffsetMs += 500L
-            syncLabel.text = "تنظیم سینک زمان: ${String.format("%.1f", subSyncOffsetMs / 1000.0)} ثانیه"
-            updateSubOverlay()
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(syncRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(10)
+            setPadding(0, 0, 0, dp(10))
         })
 
         box.addView(TextView(this).apply {
-            text = "انتخاب دستی موتور مترجم:"
+            text = "انتخاب موتور ترجمه زنده:"
             setTextColor(Color.parseColor("#C9BFA4"))
             textSize = 11.5f
             gravity = Gravity.END
@@ -398,8 +393,11 @@ class PlayerActivity : ComponentActivity() {
                     selectedEngine = key
                     getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE).edit().putString("sub_engine", key).apply()
                     persianSubEnabled = true
+                    lastOcrNorm = ""
+                    activeEngineStatus = "موتور انتخابی: $label ✓"
+                    updateSubToggleUi()
+                    Toast.makeText(this@PlayerActivity, "مترجم روی $label تنظیم شد", Toast.LENGTH_SHORT).show()
                     dialog.dismiss()
-                    loadSyncedSubtitles(forceRefresh = true)
                 }
             }
             box.addView(rowBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -408,7 +406,7 @@ class PlayerActivity : ComponentActivity() {
         }
 
         val toggleBtn = TextView(this).apply {
-            text = if (persianSubEnabled) "خاموش کردن زیرنویس" else "روشن کردن زیرنویس"
+            text = if (persianSubEnabled) "خاموش کردن مترجم زنده" else "روشن کردن مترجم زنده"
             setTextColor(Color.WHITE)
             textSize = 12.5f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -423,7 +421,6 @@ class PlayerActivity : ComponentActivity() {
             setOnClickListener {
                 persianSubEnabled = !persianSubEnabled
                 updateSubToggleUi()
-                if (persianSubEnabled && syncedCues.isEmpty()) loadSyncedSubtitles(false)
                 dialog.dismiss()
             }
         }
@@ -587,7 +584,7 @@ class PlayerActivity : ComponentActivity() {
         mpTextureView.visibility = View.VISIBLE
         mpControlsOverlay?.visibility = View.VISIBLE
         loadingOverlay.visibility = View.GONE
-        syncedSubBoxRef?.bringToFront()
+        liveSubBoxRef?.bringToFront()
         mpControlsOverlay?.bringToFront()
         topBarRef?.bringToFront()
 
@@ -664,7 +661,6 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    // منوی شیشه‌ای، جمع‌وجور و مدرن برای انتخاب پلیر
     private fun showPlayerPickerDialog(
         playerView: PlayerView,
         mpTextureView: TextureView,
@@ -694,31 +690,22 @@ class PlayerActivity : ComponentActivity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(4), 0, dp(4), dp(8))
         }
-        val titleTxt = TextView(this).apply {
+        headerRow.addView(TextView(this).apply {
             text = "انتخاب پلیر پخش"
             setTextColor(Color.WHITE)
             textSize = 13.5f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val closeBtn = TextView(this).apply {
+        })
+        headerRow.addView(TextView(this).apply {
             text = "✕"
             setTextColor(Color.parseColor("#B8C6DA"))
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(2), dp(8), dp(2))
             setOnClickListener { dialog.dismiss() }
-        }
-        headerRow.addView(titleTxt)
-        headerRow.addView(closeBtn)
-        box.addView(headerRow)
-
-        val divider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#24FFFFFF"))
-        }
-        box.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-            bottomMargin = dp(8)
         })
+        box.addView(headerRow)
 
         val items = listOf(
             Triple("پلیر داخلی ۱ (ExoPlayer)", "▶", 0),
@@ -756,7 +743,7 @@ class PlayerActivity : ComponentActivity() {
                                 loadingOverlay.visibility = View.GONE
                                 playerView.visibility = View.VISIBLE
                                 exoPlayer?.playWhenReady = true
-                                syncedSubBoxRef?.bringToFront()
+                                liveSubBoxRef?.bringToFront()
                                 topBarRef?.bringToFront()
                             } else {
                                 Toast.makeText(this@PlayerActivity, "لطفاً چند ثانیه صبر کنید", Toast.LENGTH_SHORT).show()
@@ -769,35 +756,13 @@ class PlayerActivity : ComponentActivity() {
                                 Toast.makeText(this@PlayerActivity, "لطفاً چند ثانیه صبر کنید", Toast.LENGTH_SHORT).show()
                             }
                         }
-                        2 -> {
-                            if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
-                            } else {
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = null, useChooser = false)
-                            }
+                        2 -> if (!currentUrl.isNullOrBlank()) openInExternalPlayer(this@PlayerActivity, currentUrl)
+                        3 -> if (!currentUrl.isNullOrBlank()) {
+                            val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) "com.mxtech.videoplayer.pro" else "com.mxtech.videoplayer.ad"
+                            openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = pkg)
                         }
-                        3 -> {
-                            if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
-                            } else {
-                                val pkg = if (isPackageInstalled("com.mxtech.videoplayer.pro")) "com.mxtech.videoplayer.pro" else "com.mxtech.videoplayer.ad"
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = pkg, useChooser = false)
-                            }
-                        }
-                        4 -> {
-                            if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
-                            } else {
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = "org.videolan.vlc", useChooser = false)
-                            }
-                        }
-                        5 -> {
-                            if (currentUrl.isNullOrBlank()) {
-                                Toast.makeText(this@PlayerActivity, "لینک ویدیو هنوز آماده نیست", Toast.LENGTH_SHORT).show()
-                            } else {
-                                openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = null, useChooser = true)
-                            }
-                        }
+                        4 -> if (!currentUrl.isNullOrBlank()) openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = "org.videolan.vlc")
+                        5 -> if (!currentUrl.isNullOrBlank()) openInExternalPlayer(this@PlayerActivity, currentUrl, useChooser = true)
                     }
                 }
             }
@@ -852,16 +817,20 @@ class PlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val epUrl = intent.getStringExtra("ep_url") ?: return finish()
-        currentEpUrl = epUrl
-        currentAnimeTitle = intent.getStringExtra("anime_title")
-            ?: (intent.getStringExtra("title") ?: "").replace(Regex("\\s*Ep\\s*\\d+.*$", RegexOption.IGNORE_CASE), "").trim()
-        currentEpisodeNum = intent.getStringExtra("episode_num") ?: "1"
-
+        // قفل قطعی پخش ویدیو برای کاربران مهمان (بدون ورود/ثبت‌نام هرگز پخش نشود)
         val sp = getSharedPreferences("kuro_prefs", Context.MODE_PRIVATE)
+        val savedToken = sp.getString("auth_token", "") ?: ""
+        if (savedToken.isBlank()) {
+            Toast.makeText(this, "برای تماشای ویدیو ابتدا باید وارد حساب کاربری شوید یا ثبت‌نام کنید", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+
+        val epUrl = intent.getStringExtra("ep_url") ?: return finish()
         val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true) && sp.getBoolean("auto_fa_sub", true)
         persianSubEnabled = subtitlesEnabled
         selectedEngine = sp.getString("sub_engine", intent.getStringExtra("default_engine") ?: "auto") ?: "auto"
+        activeEngineStatus = "موتور فعال: ${SubtitleTranslator.engineLabel(selectedEngine)} ✓"
 
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -909,7 +878,7 @@ class PlayerActivity : ComponentActivity() {
         }.also { mpTextureViewRef = it }
         root.addView(mpTextureView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
 
-        val syncedSubBox = TextView(this).apply {
+        val liveSubBox = TextView(this).apply {
             text = ""
             setTextColor(Color.WHITE)
             textSize = 17f
@@ -922,13 +891,13 @@ class PlayerActivity : ComponentActivity() {
             isFocusable = false
             setPadding(dp(22), dp(9), dp(22), dp(9))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50A0D14"))
+                setColor(Color.parseColor("#F20A0D14"))
                 cornerRadius = dp(10).toFloat()
                 setStroke(dp(1), Color.parseColor("#38FFFFFF"))
             }
-        }.also { syncedSubBoxRef = it }
+        }.also { liveSubBoxRef = it }
         root.addView(
-            syncedSubBox,
+            liveSubBox,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 setMargins(dp(24), 0, dp(24), dp(14))
             }
@@ -1047,7 +1016,7 @@ class PlayerActivity : ComponentActivity() {
         val pickerBtn = makeUniformTopButton("پلیرها", "#E6FF6B1A") {
             showPlayerPickerDialog(playerView, mpTextureView, loadingOverlay)
         }
-        val subToggleBtn = makeUniformTopButton("زیرنویس فارسی", "#D9228B4E") {
+        val subToggleBtn = makeUniformTopButton("مترجم فارسی ✓", "#D9228B4E") {
             showSubtitleGlassDialog()
         }.also { subToggleBtnRef = it }
         val dlBtn = makeUniformTopButton("⬇ دانلود", "#B8141824") {
@@ -1073,10 +1042,6 @@ class PlayerActivity : ComponentActivity() {
         )
 
         setContentView(root)
-
-        if (persianSubEnabled) {
-            loadSyncedSubtitles(forceRefresh = false)
-        }
 
         fun startNativePlayback(streamUrl: String, reqHeaders: Map<String, String>) {
             val iframeOrigin = extractOrigin(currentEmbedUrl ?: epUrl)
@@ -1123,10 +1088,10 @@ class PlayerActivity : ComponentActivity() {
                 player.prepare()
                 player.playWhenReady = true
                 loadingOverlay.visibility = View.GONE
-                syncedSubBoxRef?.bringToFront()
+                liveSubBoxRef?.bringToFront()
                 topBarRef?.bringToFront()
-                mainHandler.removeCallbacks(syncedSubTicker)
-                mainHandler.post(syncedSubTicker)
+                mainHandler.removeCallbacks(liveOcrTicker)
+                mainHandler.postDelayed(liveOcrTicker, 700)
             }
         }
 
@@ -1149,12 +1114,6 @@ class PlayerActivity : ComponentActivity() {
                 val low = u.lowercase()
                 if (adDomains.any { low.contains(it) }) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                }
-                if ((low.contains(".vtt") || low.contains(".srt")) && capturedSubtitleUrl == null) {
-                    capturedSubtitleUrl = u
-                    if (persianSubEnabled && syncedCues.isEmpty()) {
-                        mainHandler.post { loadSyncedSubtitles(false) }
-                    }
                 }
                 val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts") && !low.contains("ads")
                 if (isVideoStream && streamCaptured.compareAndSet(false, true)) {
@@ -1186,15 +1145,15 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        mainHandler.removeCallbacks(syncedSubTicker)
+        mainHandler.removeCallbacks(liveOcrTicker)
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         if (streamCaptured.get()) {
-            mainHandler.removeCallbacks(syncedSubTicker)
-            mainHandler.post(syncedSubTicker)
+            mainHandler.removeCallbacks(liveOcrTicker)
+            mainHandler.postDelayed(liveOcrTicker, 450)
         }
     }
 
@@ -1214,6 +1173,8 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        textRecognizer?.close()
+        textRecognizer = null
         exoPlayer?.release()
         releaseMediaPlayer()
         embedWebView?.destroy()

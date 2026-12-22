@@ -1,45 +1,27 @@
 package com.neoanime.app
 
-import android.content.Context
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
-import java.io.File
 import java.net.URLEncoder
-import java.nio.ByteBuffer
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import java.util.zip.GZIPInputStream
 
 object SubtitleTranslator {
-    data class TimedCue(
-        val startMs: Long,
-        val endMs: Long,
-        val startTs: String,
-        val endTs: String,
-        var text: String
-    )
-
-    data class SyncedSubResult(
-        val cues: List<TimedCue>,
-        val sourceLabel: String
-    )
-
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-    private val subHttp = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(65, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+    private val fastHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
         .build()
 
+    @Volatile private var edgeToken: String = ""
+    @Volatile private var edgeTokenExp: Long = 0L
+
     val ENGINES = listOf(
-        "auto" to "خودکار (فارسی آماده + جمینای + پشتیبان)",
+        "auto" to "خودکار (جمینای پنل + پشتیبان رایگان)",
         "gemini" to "Gemini AI (محاوره‌ای از پنل)",
         "microsoft" to "Microsoft / Edge (رایگان و روان)",
         "google" to "Google Translate (رایگان)",
@@ -47,162 +29,180 @@ object SubtitleTranslator {
         "mymemory" to "MyMemory (رایگان)"
     )
 
-    private fun md5(s: String): String =
-        MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
-
-    private fun decodeSmartBytes(raw: ByteArray): String {
-        val data = if (raw.size >= 2 && raw[0] == 0x1f.toByte() && raw[1] == 0x8b.toByte()) {
-            try { GZIPInputStream(ByteArrayInputStream(raw)).use { it.readBytes() } } catch (_: Exception) { raw }
-        } else raw
-        return try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(data)).toString()
-        } catch (_: Exception) {
-            try { String(data, Charset.forName("windows-1256")) } catch (_: Exception) { String(data, Charsets.UTF_8) }
-        }
+    fun engineLabel(key: String): String {
+        return ENGINES.firstOrNull { it.first == key }?.second ?: "خودکار"
     }
 
-    private fun downloadText(url: String, referer: String? = null): String? = try {
-        val b = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA)
-        if (!referer.isNullOrBlank()) b.header("Referer", referer)
-        AnimeScraper.http.newCall(b.build()).execute().use {
-            if (!it.isSuccessful) null else it.body?.bytes()?.let { bytes -> decodeSmartBytes(bytes) }
-        }
-    } catch (_: Exception) {
-        null
-    }
-
-    fun fetchSyncedPersianSubtitles(
-        context: Context,
-        animeTitle: String,
-        episodeStr: String,
-        directSubUrl: String? = null,
-        referer: String? = null,
-        engine: String = "auto",
-        forceRefresh: Boolean = false
-    ): SyncedSubResult? {
+    fun translateLiveLine(sourceText: String, engine: String = "auto"): Pair<String, String> {
+        val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isBlank()) return "" to "none"
         val eng = engine.trim().lowercase().ifBlank { "auto" }
-        val epInt = episodeStr.trim().toFloatOrNull()?.toInt()?.coerceAtLeast(1) ?: 1
-        val seed = (if (!directSubUrl.isNullOrBlank()) directSubUrl else "${animeTitle.lowercase().trim()}_ep_$epInt") + "_$eng"
-        val cacheFile = File(context.cacheDir, "sub_v63_${md5(seed)}.vtt")
-        val metaFile = File(context.cacheDir, "sub_v63_${md5(seed)}.meta")
 
-        if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 30) {
-            val cues = parseTimedCues(cacheFile.readText(Charsets.UTF_8))
-            if (cues.isNotEmpty()) {
-                val lbl = if (metaFile.exists()) metaFile.readText(Charsets.UTF_8).trim() else "زیرنویس فارسی کش‌شده ✓"
-                return SyncedSubResult(cues, lbl)
+        // 1) اگر روی auto یا gemini است، اول مستقیم به سرور (کلید جمینای پنل) بفرست
+        if (eng == "auto" || eng == "gemini") {
+            val srv = translateViaPanelServer(cleaned, eng)
+            if (srv != null && srv.first.isNotBlank()) {
+                return srv
             }
         }
 
-        // اولویت ۱ و ۲: سرور مدیریت (فارسی آماده Wyzie/OpenSubtitles -> Gemini پنل -> 4 موتور رایگان)
-        try {
+        // 2) اجرای موتور انتخاب‌شده به‌صورت مستقیم و سریع با زنجیره پشتیبان
+        val order = when (eng) {
+            "microsoft" -> listOf("microsoft", "google", "lingva", "mymemory")
+            "google" -> listOf("google", "microsoft", "lingva", "mymemory")
+            "lingva" -> listOf("lingva", "google", "microsoft", "mymemory")
+            "mymemory" -> listOf("mymemory", "google", "microsoft", "lingva")
+            else -> listOf("microsoft", "google", "lingva", "mymemory")
+        }
+
+        for (item in order) {
+            val res = when (item) {
+                "microsoft" -> translateMicrosoft(cleaned)
+                "google" -> translateGoogle(cleaned)
+                "lingva" -> translateLingva(cleaned)
+                "mymemory" -> translateMyMemory(cleaned)
+                else -> null
+            }
+            if (!res.isNullOrBlank()) {
+                return polishPersian(res, colloquial = true) to item
+            }
+        }
+        return "" to "failed"
+    }
+
+    private fun translateViaPanelServer(text: String, engine: String): Pair<String, String>? {
+        return try {
             val body = JSONObject()
-                .put("title", animeTitle)
-                .put("episode", epInt)
-                .put("season", 1)
-                .put("engine", eng)
-            if (!directSubUrl.isNullOrBlank()) body.put("sub_url", directSubUrl)
+                .put("text", text)
+                .put("engine", engine)
             val req = Request.Builder()
-                .url("${RemoteConfig.panelBaseUrl()}/api/subtitles")
+                .url("${RemoteConfig.panelBaseUrl()}/api/translate-line")
                 .post(body.toString().toRequestBody(JSON_MEDIA))
                 .header("User-Agent", AnimeScraper.UA)
                 .build()
-            subHttp.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val obj = JSONObject(resp.body?.string() ?: "{}")
-                    val vtt = obj.optString("vtt", "")
-                    val src = obj.optString("source", "server")
-                    val cues = parseTimedCues(vtt)
-                    if (cues.isNotEmpty()) {
-                        val lbl = when {
-                            src.contains("human_fa") -> "زیرنویس فارسی انسانی ✓"
-                            src.contains("gemini") -> "ترجمه هوشمند جمینای (سینک) ✓"
-                            src.contains("microsoft") -> "ترجمه Microsoft Edge (سینک) ✓"
-                            src.contains("google") -> "ترجمه Google (سینک) ✓"
-                            src.contains("lingva") -> "ترجمه Lingva (سینک) ✓"
-                            src.contains("mymemory") -> "ترجمه MyMemory (سینک) ✓"
-                            else -> "زیرنویس فارسی سینک‌شده ✓"
-                        }
-                        cacheFile.writeText(vtt, Charsets.UTF_8)
-                        metaFile.writeText(lbl, Charsets.UTF_8)
-                        return SyncedSubResult(cues, lbl)
-                    }
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val obj = JSONObject(resp.body?.string() ?: "{}")
+                val tr = obj.optString("translated", "").trim()
+                val used = obj.optString("engine", engine).trim()
+                if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) {
+                    val isAi = used.contains("gemini", true)
+                    polishPersian(tr, colloquial = !isAi) to used
+                } else {
+                    null
                 }
             }
         } catch (_: Exception) {
+            null
         }
+    }
 
-        // اولویت ۳ (پشتیبان مستقیم داخل اپ): اگر فایل زیرنویس سایت موجود بود
-        if (!directSubUrl.isNullOrBlank()) {
-            downloadText(directSubUrl, referer)?.let { raw ->
-                val parsed = parseTimedCues(raw)
-                if (parsed.isNotEmpty()) {
-                    val merged = mergeBrokenCues(parsed)
-                    translateCuesFallback(merged)
-                    saveCache(cacheFile, metaFile, merged, "ترجمه فارسی رایگان (سینک محلی) ✓")
-                    return SyncedSubResult(merged, "ترجمه فارسی رایگان (سینک محلی) ✓")
+    private fun getEdgeToken(): String? {
+        val now = System.currentTimeMillis()
+        if (edgeToken.isNotBlank() && now < edgeTokenExp) return edgeToken
+        return try {
+            val req = Request.Builder()
+                .url("https://edge.microsoft.com/translate/auth")
+                .header("User-Agent", AnimeScraper.UA)
+                .build()
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val tok = resp.body?.string()?.trim() ?: return null
+                if (tok.isNotBlank()) {
+                    edgeToken = tok
+                    edgeTokenExp = now + 480_000L
+                    tok
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun translateMicrosoft(line: String): String? {
+        return try {
+            val tok = getEdgeToken() ?: return null
+            val arr = JSONArray().put(JSONObject().put("Text", line))
+            val req = Request.Builder()
+                .url("https://api-edge.cognitive.microsofttranslator.com/translate?from=&to=fa&api-version=3.0")
+                .post(arr.toString().toRequestBody(JSON_MEDIA))
+                .header("Authorization", "Bearer $tok")
+                .header("User-Agent", AnimeScraper.UA)
+                .build()
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val tr = JSONArray(body)
+                    .optJSONObject(0)
+                    ?.optJSONArray("translations")
+                    ?.optJSONObject(0)
+                    ?.optString("text", "")
+                    ?.trim()
+                if (!tr.isNullOrBlank() && tr.any { it in '\u0600'..'\u06FF' }) tr else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun translateGoogle(line: String): String? {
+        return try {
+            val q = URLEncoder.encode(line, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
+            val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val sents = JSONArray(body).getJSONArray(0)
+                val sb = StringBuilder()
+                for (i in 0 until sents.length()) {
+                    sb.append(sents.optJSONArray(i)?.optString(0, "") ?: "")
                 }
+                val out = sb.toString().trim()
+                if (out.isNotBlank() && out.any { it in '\u0600'..'\u06FF' }) out else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun translateLingva(line: String): String? {
+        val q = URLEncoder.encode(line, "UTF-8").replace("+", "%20")
+        val hosts = listOf("https://lingva.ml", "https://lingva.lunar.icu", "https://translate.plausibility.cloud")
+        for (host in hosts) {
+            try {
+                val req = Request.Builder().url("$host/api/v1/auto/fa/$q").header("User-Agent", AnimeScraper.UA).build()
+                fastHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val tr = JSONObject(resp.body?.string() ?: "{}").optString("translation", "").trim()
+                    if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) return tr
+                }
+            } catch (_: Exception) {
             }
         }
         return null
     }
 
-    private fun saveCache(vttFile: File, metaFile: File, cues: List<TimedCue>, label: String) {
-        try {
-            val sb = StringBuilder("WEBVTT\n\n")
-            cues.forEachIndexed { idx, c -> sb.append("${idx + 1}\n${c.startTs} --> ${c.endTs}\n${c.text}\n\n") }
-            vttFile.writeText(sb.toString(), Charsets.UTF_8)
-            metaFile.writeText(label, Charsets.UTF_8)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun translateCuesFallback(cues: MutableList<TimedCue>) {
-        var i = 0
-        while (i < cues.size) {
-            val chunk = cues.subList(i, (i + 12).coerceAtMost(cues.size))
-            val src = chunk.map { it.text }
-            val tr = translateBatchGoogle(src) ?: translateMyMemory(src.take(4)) ?: src
-            for (k in tr.indices) {
-                if (k < chunk.size) chunk[k].text = polishPersian(tr[k])
+    private fun translateMyMemory(line: String): String? {
+        return try {
+            val q = URLEncoder.encode(line.take(400), "UTF-8")
+            val req = Request.Builder()
+                .url("https://api.mymemory.translated.net/get?q=$q&langpair=en|fa")
+                .header("User-Agent", AnimeScraper.UA)
+                .build()
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val obj = JSONObject(resp.body?.string() ?: "{}")
+                if (obj.optInt("responseStatus", 0) != 200) return null
+                val txt = obj.optJSONObject("responseData")?.optString("translatedText", "")?.trim() ?: return null
+                if (txt.isNotBlank() && !txt.contains("MYMEMORY WARNING", true) && txt.any { it in '\u0600'..'\u06FF' }) txt else null
             }
-            i += 12
-        }
-    }
-
-    private fun translateBatchGoogle(lines: List<String>): List<String>? {
-        return try {
-            val q = URLEncoder.encode(lines.joinToString("\n"), "UTF-8")
-            val raw = downloadText("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q") ?: return null
-            val sents = JSONArray(raw).getJSONArray(0)
-            val sb = StringBuilder()
-            for (i in 0 until sents.length()) sb.append(sents.optJSONArray(i)?.optString(0, "") ?: "")
-            val out = sb.toString().trim().split("\n").map { it.trim() }
-            if (out.size == lines.size) out else null
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun translateMyMemory(lines: List<String>): List<String>? {
-        return try {
-            val j = lines.joinToString("\n")
-            if (j.length > 400) return null
-            val raw = downloadText("https://api.mymemory.translated.net/get?q=${URLEncoder.encode(j, "UTF-8")}&langpair=en|fa") ?: return null
-            val obj = JSONObject(raw)
-            if (obj.optInt("responseStatus", 0) != 200) return null
-            val txt = obj.optJSONObject("responseData")?.optString("translatedText", "") ?: return null
-            val out = txt.trim().split("\n").map { it.trim() }
-            if (out.size == lines.size) out else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun polishPersian(input: String): String {
+    private fun polishPersian(input: String, colloquial: Boolean): String {
         var s = input
             .replace("\u064A", "\u06CC")
             .replace("\u0643", "\u06A9")
@@ -213,85 +213,26 @@ object SubtitleTranslator {
             .replace(Regex("\\s+([؟،.!؛:])")) { m -> m.groupValues[1] }
             .replace(Regex("[ \\t]+"), " ")
             .trim()
+
         s = Regex("(?<![\\u0600-\\u06FF])(ن?می)\\s+(?=[\\u0600-\\u06FF])")
             .replace(s) { m -> "${m.groupValues[1]}\u200C" }
         s = Regex("([\\u0600-\\u06FF])\\s+(ها(?:ی|یی|یم|یت|یش|یمان|یتان|یشان)?)(?![\\u0600-\\u06FF])")
             .replace(s) { m -> "${m.groupValues[1]}\u200C${m.groupValues[2]}" }
-        return s.trim()
-    }
 
-    private fun parseTsMs(ts: String): Long = try {
-        val clean = ts.trim().replace(",", ".")
-        val parts = clean.split(":")
-        val secParts = parts.last().split(".")
-        val ms = secParts.getOrElse(1) { "0" }.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
-        val s = secParts[0].toLongOrNull() ?: 0L
-        val m = if (parts.size >= 2) parts[parts.size - 2].toLongOrNull() ?: 0L else 0L
-        val h = if (parts.size >= 3) parts[0].toLongOrNull() ?: 0L else 0L
-        ((h * 3600L) + (m * 60L) + s) * 1000L + ms
-    } catch (_: Exception) {
-        -1L
-    }
-
-    private fun parseTimedCues(raw: String): MutableList<TimedCue> {
-        val clean = raw.replace("\r\n", "\n").replace("\r", "\n").removePrefix("\uFEFF")
-        val blocks = clean.trim().split(Regex("\n{2,}"))
-        val list = ArrayList<TimedCue>()
-        for (block in blocks) {
-            val lines = block.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-            if (lines.isEmpty() || lines[0].uppercase().startsWith("WEBVTT") || lines[0].uppercase().startsWith("NOTE")) continue
-            val tsIdx = lines.indexOfFirst { it.contains("-->") }
-            if (tsIdx == -1) continue
-            val tsParts = lines[tsIdx].split("-->")
-            if (tsParts.size < 2) continue
-            val startTs = tsParts[0].trim().replace(",", ".")
-            val endTs = tsParts[1].trim().split(Regex("\\s+")).first().replace(",", ".")
-            val startMs = parseTsMs(startTs)
-            val endMs = parseTsMs(endTs)
-            if (startMs < 0L || endMs <= startMs) continue
-            val txt = lines.drop(tsIdx + 1)
-                .joinToString(" ")
-                .replace(Regex("<[^>]+>|\\{[^}]+\\}"), "")
-                .replace(Regex("[ \\t]+"), " ")
-                .trim()
-            if (txt.isNotEmpty()) {
-                list.add(TimedCue(startMs, endMs, startTs, endTs, txt))
+        if (colloquial) {
+            s = s.replace(Regex("^آیا\\s+"), "")
+            val phrases = listOf(
+                "چه چیزی" to "چی", "چه کسی" to "کی", "هیچ چیز" to "هیچی", "همه چیز" to "همه‌چی",
+                "آن را" to "اونو", "این را" to "اینو", "او را" to "اونو", "تو را" to "تورو",
+                "ما را" to "مارو", "شما را" to "شمارو", "می‌خواهم" to "می‌خوام", "می‌خواهد" to "می‌خواد",
+                "می‌توانم" to "می‌تونم", "می‌تواند" to "می‌تونه", "می‌دانم" to "می‌دونم", "می‌داند" to "می‌دونه",
+                "می‌شود" to "می‌شه", "نمی‌شود" to "نمی‌شه", "می‌کند" to "می‌کنه", "آن‌ها" to "اونا",
+                "این‌ها" to "اینا", "بسیار" to "خیلی", "اکنون" to "الان", "چگونه" to "چطوری", "اگر" to "اگه"
+            )
+            for ((from, to) in phrases) {
+                s = s.replace(from, to)
             }
         }
-        list.sortBy { it.startMs }
-        return list
-    }
-
-    private fun endsSentence(txt: String): Boolean {
-        val t = txt.trimEnd()
-        if (t.isEmpty()) return true
-        val last = t.last()
-        return last == '.' || last == '!' || last == '?' || last == '…' || last == '؟' || last == '。'
-    }
-
-    private fun mergeBrokenCues(cues: List<TimedCue>): MutableList<TimedCue> {
-        val out = ArrayList<TimedCue>()
-        var idx = 0
-        while (idx < cues.size) {
-            val first = cues[idx]
-            var combined = first.text.trim()
-            var endTs = first.endTs
-            var endMs = first.endMs
-            var count = 1
-            while (idx + 1 < cues.size && count < 3 && !endsSentence(combined)) {
-                val next = cues[idx + 1]
-                if (next.text.trimStart().startsWith("-") || combined.trimStart().startsWith("-")) break
-                val gap = next.startMs - endMs
-                if (gap > 750L || gap < -200L || combined.length + next.text.length > 130) break
-                combined = "$combined ${next.text.trim()}"
-                endTs = next.endTs
-                endMs = next.endMs
-                count++
-                idx++
-            }
-            out.add(TimedCue(first.startMs, endMs, first.startTs, endTs, combined))
-            idx++
-        }
-        return out
+        return s.replace(Regex("[ \\t]+"), " ").trim()
     }
 }

@@ -209,6 +209,11 @@ fun KuroStreamApp() {
         }
 
         fun openAnime(item: AnimeItem) {
+            if (authToken.isBlank()) {
+                pendingAnime = item
+                openAuth()
+                return
+            }
             scope.launch {
                 loading = true
                 try {
@@ -376,11 +381,13 @@ fun KuroStreamApp() {
                         }
                     },
                     onPlayEpisode = { ep ->
-                        if (authToken.isNotBlank()) {
-                            scope.launch {
-                                AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
-                                refreshCloudLibrary(authToken)
-                            }
+                        if (authToken.isBlank()) {
+                            openAuth()
+                            return@AnimeDetailView
+                        }
+                        scope.launch {
+                            AuthApi.saveHistory(authToken, AnimeItem(detail.url, detail.title, detail.poster), ep.number)
+                            refreshCloudLibrary(authToken)
                         }
                         val intent = Intent(ctx, PlayerActivity::class.java).apply {
                             putExtra("ep_url", ep.url)
@@ -1284,7 +1291,7 @@ private fun SettingsTabView(
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("دریافت خودکار زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
-                    Text("سینک ۱۰۰٪ بدون تاخیر OCR", color = palette.muted, fontSize = 11.5.sp)
+                    Text("ترجمه زنده زیرنویس ویدیو با ۵ موتور + جمینای پنل", color = palette.muted, fontSize = 11.5.sp)
                 }
                 NeoSwitch(checked = autoFaSub, onCheckedChange = onAutoFaSubChange, palette = palette)
             }

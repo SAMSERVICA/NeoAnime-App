@@ -25,7 +25,7 @@ data class LiveConfig(
 )
 
 object RemoteConfig {
-    const val CURRENT_VERSION_CODE = 21
+    const val CURRENT_VERSION_CODE = 22
 
     private const val ENC_BASE_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNA=="
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
