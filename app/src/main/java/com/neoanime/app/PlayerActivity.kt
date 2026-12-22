@@ -1211,7 +1211,6 @@ class PlayerActivity : ComponentActivity() {
                 mainHandler.post(syncedSubTicker)
                 startSyncedSubtitleLoad()
                 mainHandler.removeCallbacks(liveOcrTicker)
-        mainHandler.removeCallbacks(syncedSubTicker)
                 mainHandler.postDelayed(liveOcrTicker, 400)
             }
         }
@@ -1281,7 +1280,7 @@ class PlayerActivity : ComponentActivity() {
         super.onResume()
         if (streamCaptured.get()) {
             mainHandler.removeCallbacks(liveOcrTicker)
-        mainHandler.removeCallbacks(syncedSubTicker)
+            mainHandler.removeCallbacks(syncedSubTicker)
             mainHandler.post(syncedSubTicker)
             mainHandler.postDelayed(liveOcrTicker, 250)
         }
