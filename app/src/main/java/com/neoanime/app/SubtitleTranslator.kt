@@ -23,8 +23,8 @@ object SubtitleTranslator {
     @Volatile private var edgeTokenExp: Long = 0L
 
     val ENGINES = listOf(
-        "auto" to "خودکار (فوری + ارتقا با جمینای)",
-        "gemini" to "Gemini AI (محاوره‌ای از پنل)",
+        "auto" to "خودکار (سریع و تمیز — بدون تاخیر)",
+        "gemini" to "Gemini AI (هوش مصنوعی از پنل)",
         "microsoft" to "Microsoft / Edge (رایگان و روان)",
         "google" to "Google Translate (رایگان)",
         "lingva" to "Lingva (اوپن‌سورس رایگان)",
@@ -49,11 +49,12 @@ object SubtitleTranslator {
         engine: String = "auto"
     ): Pair<List<SubtitleCue>, String> {
         return try {
+            val effectiveEngine = if (engine.trim().lowercase() == "auto") "microsoft" else engine.trim().lowercase()
             val body = JSONObject()
                 .put("anime_title", animeTitle)
                 .put("episode_num", episodeNum)
                 .put("sub_url", subUrl ?: "")
-                .put("engine", engine)
+                .put("engine", effectiveEngine)
             val req = Request.Builder()
                 .url("${RemoteConfig.panelBaseUrl()}/api/subtitles/fetch-and-translate")
                 .post(body.toString().toRequestBody(JSON_MEDIA))
@@ -92,7 +93,8 @@ object SubtitleTranslator {
         if (cleaned.isBlank()) return "" to "none"
         val eng = engine.trim().lowercase().ifBlank { "auto" }
 
-        if (eng == "auto" || eng == "gemini") {
+        // فقط در صورت انتخاب مستقیم Gemini به سرور درخواست بده؛ حالت خودکار مستقیماً از موتورهای سریع (~180ms) استفاده می‌کند
+        if (eng == "gemini") {
             val srv = translateViaPanelServer(cleaned, eng)
             if (srv != null && srv.first.isNotBlank()) {
                 return srv

@@ -433,34 +433,46 @@ object AnimeScraper {
         baseParams.add("order=${URLEncoder.encode(effectiveOrder, "UTF-8")}")
         val queryStr = baseParams.joinToString("&")
 
-        val primaryBase = liveSources.firstOrNull { it.contains("gogoanimetv", true) } ?: liveSources.first()
-
-        try {
-            val targetPg = if (isOldest) (10 + page) else page
-            val url = if (targetPg <= 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$targetPg&$queryStr"
-            var cards = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
-            if (isOldest && cards.isEmpty() && page == 1) {
-                for (pg in listOf(6, 3, 1)) {
-                    try {
-                        val fallbackUrl = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$pg&$queryStr"
-                        val c = parseSiteCards(fetchText(fallbackUrl, "$primaryBase/"), primaryBase)
-                        if (c.isNotEmpty()) {
-                            cards = c
-                            break
-                        }
-                    } catch (_: Exception) {}
-                }
+        // اگر فیلتر «آرشیو کلاسیک / قدیمی‌ترین» بدون ژانر انتخاب شده، ابتدا آرشیو AllAnime را هم بررسی کن
+        if (isOldest && qTrim.isBlank() && genreVal.isBlank() && typeVal.isBlank()) {
+            try {
+                val aa = searchAllAnime("", page = page + 1, limit = 24, sortBy = "Top")
+                if (aa.isNotEmpty()) return@withContext aa
+            } catch (_: Exception) {
             }
-            if (isOldest) cards = cards.reversed()
-
-            if (cards.isNotEmpty()) {
-                val filtered = if (qTrim.isNotBlank()) {
-                    cards.filter { it.title.contains(qTrim, ignoreCase = true) }
-                } else cards
-                if (filtered.isNotEmpty()) return@withContext filtered
-            }
-        } catch (_: Exception) {
         }
+
+        val orderedBases = liveSources.sortedByDescending { it.contains("gogoanimetv", true) }
+        for (primaryBase in orderedBases) {
+            try {
+                val targetPg = if (isOldest) (10 + page) else page
+                val url = if (targetPg <= 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$targetPg&$queryStr"
+                var cards = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
+                if (isOldest && cards.isEmpty() && page == 1) {
+                    for (pg in listOf(6, 3, 1)) {
+                        try {
+                            val fallbackUrl = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/?page=$pg&$queryStr"
+                            val c = parseSiteCards(fetchText(fallbackUrl, "$primaryBase/"), primaryBase)
+                            if (c.isNotEmpty()) {
+                                cards = c
+                                break
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                if (isOldest) cards = cards.reversed()
+
+                if (cards.isNotEmpty()) {
+                    val filtered = if (qTrim.isNotBlank()) {
+                        cards.filter { it.title.contains(qTrim, ignoreCase = true) }
+                    } else cards
+                    if (filtered.isNotEmpty()) return@withContext filtered
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val primaryBase = orderedBases.first()
 
         if (qTrim.isNotBlank()) {
             try {

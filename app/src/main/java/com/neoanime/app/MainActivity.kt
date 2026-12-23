@@ -134,6 +134,7 @@ fun KuroStreamApp() {
         var resetCode by remember { mutableStateOf("") }
         var resetNewPass by remember { mutableStateOf("") }
         var resetMsg by remember { mutableStateOf<String?>(null) }
+        var resetMsgIsError by remember { mutableStateOf(true) }
         var resetLoading by remember { mutableStateOf(false) }
 
         var liveConfig by remember { mutableStateOf(RemoteConfig.fallbackConfig()) }
@@ -150,6 +151,7 @@ fun KuroStreamApp() {
         var myListFilterText by remember { mutableStateOf("") }
 
         var searchQuery by remember { mutableStateOf("") }
+        var activeCategoryTitle by remember { mutableStateOf("جستجو و آرشیو") }
         var selGenre by remember { mutableStateOf("" to "همه ژانرها") }
         var selStatus by remember { mutableStateOf("" to "همه وضعیت‌ها") }
         var selType by remember { mutableStateOf("" to "همه نوع‌ها") }
@@ -286,18 +288,27 @@ fun KuroStreamApp() {
             }
         }
 
-        fun executeSearch(page: Int = 1, append: Boolean = false) {
+        fun executeSearch(
+            page: Int = 1,
+            append: Boolean = false,
+            qOverride: String = searchQuery,
+            genreOverride: String = selGenre.first,
+            statusOverride: String = selStatus.first,
+            typeOverride: String = selType.first,
+            orderOverride: String = selOrder.first
+        ) {
             scope.launch {
                 loading = true
                 searchEmptyMsg = null
                 advancedSearchMode = false
+                if (!append) searchResults = emptyList()
                 try {
                     val res = AnimeScraper.searchAdvanced(
-                        query = searchQuery,
-                        genreName = selGenre.first,
-                        status = selStatus.first,
-                        type = selType.first,
-                        orderBy = selOrder.first,
+                        query = qOverride,
+                        genreName = genreOverride,
+                        status = statusOverride,
+                        type = typeOverride,
+                        orderBy = orderOverride,
                         page = page
                     )
                     currentPage = page
@@ -309,6 +320,30 @@ fun KuroStreamApp() {
                     loading = false
                 }
             }
+        }
+
+        fun openHomeCategory(
+            title: String,
+            statusPair: Pair<String, String>,
+            orderPair: Pair<String, String>
+        ) {
+            searchQuery = ""
+            activeCategoryTitle = title
+            selGenre = "" to "همه ژانرها"
+            selType = "" to "همه نوع‌ها"
+            selStatus = statusPair
+            selOrder = orderPair
+            activeTab = 1
+            advancedSearchMode = false
+            executeSearch(
+                page = 1,
+                append = false,
+                qOverride = "",
+                genreOverride = "",
+                statusOverride = statusPair.first,
+                typeOverride = "",
+                orderOverride = orderPair.first
+            )
         }
 
         LaunchedEffect(Unit) {
@@ -432,9 +467,13 @@ fun KuroStreamApp() {
                                 onGoFilter = { activeTab = 1; advancedSearchMode = true },
                                 onGoMyList = { activeTab = 3 },
                                 onGoSettings = { activeTab = 4 },
-                                onOpenAnime = { openAnime(it) }
+                                onOpenAnime = { openAnime(it) },
+                                onSeeAllCategory = { title, statusPair, orderPair ->
+                                    openHomeCategory(title, statusPair, orderPair)
+                                }
                             )
                             1 -> SearchTabView(
+                                headerTitle = activeCategoryTitle,
                                 advancedSearchMode = advancedSearchMode,
                                 onAdvancedModeChange = { advancedSearchMode = it },
                                 searchQuery = searchQuery,
@@ -452,9 +491,10 @@ fun KuroStreamApp() {
                                 searchResults = searchResults,
                                 currentPage = currentPage,
                                 palette = palette,
-                                onExecuteSearch = { p, app -> executeSearch(p, app) },
+                                onExecuteSearch = { p, app -> if (!app && searchQuery.isNotBlank()) activeCategoryTitle = "نتایج: $searchQuery"; executeSearch(p, app) },
                                 onClearFilters = {
                                     searchQuery = ""
+                                    activeCategoryTitle = "جستجو و آرشیو"
                                     selGenre = "" to "همه ژانرها"
                                     selStatus = "" to "همه وضعیت‌ها"
                                     selType = "" to "همه نوع‌ها"
@@ -520,7 +560,7 @@ fun KuroStreamApp() {
                     ) {
                         NeoNavButton("خانه", "⌂", activeTab == 2, false, palette, Modifier.weight(1f)) { activeTab = 2; advancedSearchMode = false }
                         Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
-                        NeoNavButton("جستجو", "⌕", activeTab == 1, false, palette, Modifier.weight(1f)) { activeTab = 1 }
+                        NeoNavButton("جستجو", "⌕", activeTab == 1, false, palette, Modifier.weight(1f)) { activeCategoryTitle = "جستجو و آرشیو"; activeTab = 1 }
                         Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
                         NeoNavButton("لیست من", "♥", activeTab == 3, false, palette, Modifier.weight(1f)) { activeTab = 3 }
                         Box(modifier = Modifier.width(2.5.dp).fillMaxHeight().background(palette.line))
@@ -621,7 +661,12 @@ fun KuroStreamApp() {
                                 )
                             }
                             if (!resetMsg.isNullOrBlank()) {
-                                Text(resetMsg!!, color = palette.red, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    resetMsg!!,
+                                    color = if (resetMsgIsError) palette.red else palette.green,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     },
@@ -634,23 +679,36 @@ fun KuroStreamApp() {
                                         resetLoading = true
                                         resetMsg = null
                                         try {
+                                            val cleanEm = resetEmail.trim().lowercase()
+                                            resetEmail = cleanEm
                                             if (resetStep == 1) {
-                                                val msg = AuthApi.requestPasswordReset(resetEmail)
+                                                val msg = AuthApi.requestPasswordReset(cleanEm)
+                                                resetMsgIsError = false
                                                 resetMsg = msg
                                                 resetStep = 2
                                             } else {
-                                                val (tok, prof) = AuthApi.confirmPasswordReset(resetEmail, resetCode, resetNewPass)
+                                                val (tok, prof) = AuthApi.confirmPasswordReset(cleanEm, resetCode.trim(), resetNewPass)
+                                                CredentialVault.save(ctx, rememberMe, cleanEm, resetNewPass)
                                                 prefs.edit().putString("auth_token", tok).apply()
                                                 authToken = tok
                                                 userProfile = prof
-                                                emailInput = resetEmail
+                                                emailInput = cleanEm
                                                 passInput = resetNewPass
+                                                authMsg = null
+                                                resetMsg = null
+                                                resetCode = ""
+                                                resetNewPass = ""
+                                                resetStep = 1
                                                 showResetDialog = false
                                                 showAuthScreen = false
                                                 refreshCloudLibrary(tok)
-                                                Toast.makeText(ctx, "رمز عبور با موفقیت تغییر کرد و وارد شدید ✓", Toast.LENGTH_LONG).show()
+                                                Toast.makeText(ctx, "رمز عبور تغییر کرد و وارد حساب شدید ✓", Toast.LENGTH_LONG).show()
+                                                val target = pendingAnime
+                                                pendingAnime = null
+                                                if (target != null) openAnime(target)
                                             }
                                         } catch (e: Exception) {
+                                            resetMsgIsError = true
                                             resetMsg = e.message ?: "خطا در بازیابی رمز"
                                         } finally {
                                             resetLoading = false
@@ -890,7 +948,8 @@ private fun HomeTabView(
     onGoFilter: () -> Unit,
     onGoMyList: () -> Unit,
     onGoSettings: () -> Unit,
-    onOpenAnime: (AnimeItem) -> Unit
+    onOpenAnime: (AnimeItem) -> Unit,
+    onSeeAllCategory: (String, Pair<String, String>, Pair<String, String>) -> Unit
 ) {
     when {
         homeLoading -> {
@@ -989,13 +1048,41 @@ private fun HomeTabView(
                 }
 
                 Spacer(Modifier.height(18.dp))
-                NeoCarouselSection("در حال پخش", palette.accent, Color(0xFF111111), homeCatalog.airing, palette) { onOpenAnime(it) }
+                NeoCarouselSection(
+                    title = "در حال پخش",
+                    tagBg = palette.accent,
+                    tagFg = Color(0xFF111111),
+                    list = homeCatalog.airing,
+                    palette = palette,
+                    onSeeAll = { onSeeAllCategory("در حال پخش", "ongoing" to "در حال پخش", "update" to "جدیدترین") }
+                ) { onOpenAnime(it) }
                 Spacer(Modifier.height(18.dp))
-                NeoCarouselSection("جدیدترین‌ها", palette.yellow, Color(0xFF111111), homeCatalog.seasonal, palette) { onOpenAnime(it) }
+                NeoCarouselSection(
+                    title = "جدیدترین‌ها",
+                    tagBg = palette.yellow,
+                    tagFg = Color(0xFF111111),
+                    list = homeCatalog.seasonal,
+                    palette = palette,
+                    onSeeAll = { onSeeAllCategory("جدیدترین‌ها", "" to "همه وضعیت‌ها", "update" to "جدیدترین") }
+                ) { onOpenAnime(it) }
                 Spacer(Modifier.height(18.dp))
-                NeoCarouselSection("محبوب‌ترین‌ها", palette.pink, Color(0xFF111111), homeCatalog.popular, palette) { onOpenAnime(it) }
+                NeoCarouselSection(
+                    title = "محبوب‌ترین‌ها",
+                    tagBg = palette.pink,
+                    tagFg = Color(0xFF111111),
+                    list = homeCatalog.popular,
+                    palette = palette,
+                    onSeeAll = { onSeeAllCategory("محبوب‌ترین‌ها", "" to "همه وضعیت‌ها", "popular" to "محبوب‌ترین") }
+                ) { onOpenAnime(it) }
                 Spacer(Modifier.height(18.dp))
-                NeoCarouselSection("آرشیو کلاسیک و قدیمی‌ها", palette.green, Color(0xFF111111), homeCatalog.classics, palette) { onOpenAnime(it) }
+                NeoCarouselSection(
+                    title = "آرشیو کلاسیک و قدیمی‌ها",
+                    tagBg = palette.green,
+                    tagFg = Color(0xFF111111),
+                    list = homeCatalog.classics,
+                    palette = palette,
+                    onSeeAll = { onSeeAllCategory("آرشیو کلاسیک و قدیمی‌ها", "completed" to "پایان‌یافته", "oldest" to "قدیمی‌ترین") }
+                ) { onOpenAnime(it) }
                 Spacer(Modifier.height(10.dp))
             }
         }
@@ -1004,6 +1091,7 @@ private fun HomeTabView(
 
 @Composable
 private fun SearchTabView(
+    headerTitle: String,
     advancedSearchMode: Boolean,
     onAdvancedModeChange: (Boolean) -> Unit,
     searchQuery: String,
@@ -1100,7 +1188,7 @@ private fun SearchTabView(
     } else {
         Column(modifier = Modifier.fillMaxSize().padding(palette.pad)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                NeoSectionHeader("جستجو و آرشیو", palette.pink, Color(0xFF111111), palette)
+                NeoSectionHeader(headerTitle, palette.pink, Color(0xFF111111), palette)
                 Box(
                     modifier = Modifier
                         .neoSurface(palette.yellow, palette.line, palette.shadow, 3.dp, 2.dp)
@@ -1645,13 +1733,26 @@ private fun NeoCarouselSection(
     tagFg: Color,
     list: List<AnimeItem>,
     palette: NeoPalette,
+    onSeeAll: () -> Unit,
     onClick: (AnimeItem) -> Unit
 ) {
     Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Box(modifier = Modifier.neoSurface(tagBg, palette.line, palette.shadow, 3.dp, 2.5.dp).padding(horizontal = 10.dp, vertical = 4.dp)) {
+        Box(
+            modifier = Modifier
+                .neoSurface(tagBg, palette.line, palette.shadow, 3.dp, 2.5.dp)
+                .clickable { onSeeAll() }
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
             Text(title, color = tagFg, fontWeight = FontWeight.Black, fontSize = 14.sp)
         }
-        Text("←", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 18.sp)
+        Box(
+            modifier = Modifier
+                .neoSurface(palette.paper, palette.line, palette.shadow, 2.dp, 2.dp)
+                .clickable { onSeeAll() }
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text("همه ←", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 12.5.sp)
+        }
     }
     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         items(list) { anime -> NeoAnimeCard(anime, palette, Modifier.width(140.dp)) { onClick(anime) } }

@@ -152,7 +152,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                     if (posMs >= 0L) {
                         val adj = posMs + subOffsetMs
-                        val active = cues.firstOrNull { adj >= it.startMs && adj <= it.endMs }
+                        val active = cues.lastOrNull { adj >= it.startMs && adj <= it.endMs }
                         if (active != null) {
                             showLivePersianSub(active.text)
                         } else {
@@ -194,7 +194,7 @@ class PlayerActivity : ComponentActivity() {
                 if (persianSubEnabled && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
-                mainHandler.postDelayed(this, 250)
+                mainHandler.postDelayed(this, 180)
             }
         }
     }
@@ -256,7 +256,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
 
-        val cropTop = (full.height * 0.71f).toInt().coerceIn(0, full.height - 16)
+        val cropTop = (full.height * 0.63f).toInt().coerceIn(0, full.height - 16)
         val cropHeight = (full.height - cropTop).coerceAtLeast(16)
         val cropped: Bitmap = try {
             Bitmap.createBitmap(full, 0, cropTop, full.width, cropHeight)
@@ -312,7 +312,7 @@ class PlayerActivity : ComponentActivity() {
                 val answeredByMain = AtomicBoolean(false)
 
                 // اگر روی auto یا gemini است، برای جلوگیری از تاخیر، یک پیش‌نمایش فوری (~200ms) نشان بده و بعد با جمینای ارتقا بده
-                if (engSnapshot == "auto" || engSnapshot == "gemini") {
+                if (engSnapshot == "gemini") {
                     previewTransJob = lifecycleScope.launch(Dispatchers.IO) {
                         delay(260)
                         if (answeredByMain.get() || lastOcrNorm != targetNorm) return@launch

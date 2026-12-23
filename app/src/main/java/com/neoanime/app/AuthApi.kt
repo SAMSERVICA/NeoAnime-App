@@ -83,14 +83,14 @@ object AuthApi {
     }
 
     suspend fun requestPasswordReset(email: String): String = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("email", email.trim())
+        val body = JSONObject().put("email", email.trim().lowercase())
         val res = postJson("/api/auth/forgot", body)
         res.optString("detail", "کد ۶ رقمی بازیابی ارسال شد")
     }
 
     suspend fun confirmPasswordReset(email: String, code: String, newPassword: String): Pair<String, UserProfile> = withContext(Dispatchers.IO) {
         val body = JSONObject()
-            .put("email", email.trim())
+            .put("email", email.trim().lowercase())
             .put("code", code.trim())
             .put("new_password", newPassword)
         val res = postJson("/api/auth/reset", body)
