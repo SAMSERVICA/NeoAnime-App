@@ -106,6 +106,7 @@ class PlayerActivity : ComponentActivity() {
     private var previewTransJob: Job? = null
     private val liveTransCache = ConcurrentHashMap<String, String>()
     @Volatile private var lastOcrNorm = ""
+    @Volatile private var pendingOcrNorm = ""
     private var emptyOcrTicks = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -194,7 +195,7 @@ class PlayerActivity : ComponentActivity() {
                 if (persianSubEnabled && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
-                mainHandler.postDelayed(this, 180)
+                mainHandler.postDelayed(this, 150)
             }
         }
     }
@@ -247,19 +248,20 @@ class PlayerActivity : ComponentActivity() {
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(854, 480)
+            activeTv.getBitmap(1024, 576)
         } catch (_: Exception) {
             null
         }
-        if (full == null || full.width < 32 || full.height < 32) {
+        if (full == null || full.width < 64 || full.height < 64) {
             ocrBusy.set(false)
             return
         }
 
-        val cropTop = (full.height * 0.63f).toInt().coerceIn(0, full.height - 16)
-        val cropHeight = (full.height - cropTop).coerceAtLeast(16)
+        val cropTop = (full.height * 0.65f).toInt().coerceIn(0, full.height - 24)
+        val cropHeight = (full.height - cropTop).coerceAtLeast(24)
+        val cropW = full.width
         val cropped: Bitmap = try {
-            Bitmap.createBitmap(full, 0, cropTop, full.width, cropHeight)
+            Bitmap.createBitmap(full, 0, cropTop, cropW, cropHeight)
         } catch (_: Exception) {
             full.recycle()
             ocrBusy.set(false)
@@ -272,15 +274,27 @@ class PlayerActivity : ComponentActivity() {
         }
         recognizer.process(InputImage.fromBitmap(cropped, 0))
             .addOnSuccessListener { result ->
-                val rawLines = result.textBlocks
-                    .sortedBy { it.boundingBox?.top ?: 0 }
+                // فیلتر کردن واترمارک‌ها و متن‌های خیلی ریزِ گوشه تصویر؛ فقط خطوط زیرنویس واقعی نگه داشته شوند
+                val validLines = result.textBlocks
                     .flatMap { it.lines }
+                    .filter { ln ->
+                        val box = ln.boundingBox
+                        if (box == null) true
+                        else {
+                            val h = box.height()
+                            val centerX = (box.left + box.right) / 2f
+                            h >= 12 && centerX > cropW * 0.08f && centerX < cropW * 0.92f
+                        }
+                    }
+                    .sortedBy { it.boundingBox?.top ?: 0 }
                     .map { it.text.trim() }
                     .filter { it.isNotEmpty() }
-                val joined = rawLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+
+                val joined = validLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
                 val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
 
                 if (letterCount < 3) {
+                    pendingOcrNorm = ""
                     emptyOcrTicks++
                     if (emptyOcrTicks >= 2) {
                         lastOcrNorm = ""
@@ -291,7 +305,17 @@ class PlayerActivity : ComponentActivity() {
 
                 emptyOcrTicks = 0
                 val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
-                if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) return@addOnSuccessListener
+                if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) {
+                    pendingOcrNorm = ""
+                    return@addOnSuccessListener
+                }
+
+                // تثبیت ۱ فریم (150ms) تا متن نیمه‌کاره هنگام تعویض دیالوگ غلط خوانده نشود
+                if (!isSimilar(norm, pendingOcrNorm)) {
+                    pendingOcrNorm = norm
+                    return@addOnSuccessListener
+                }
+                pendingOcrNorm = ""
 
                 lastOcrNorm = norm
                 activeTransJob?.cancel()
@@ -311,10 +335,10 @@ class PlayerActivity : ComponentActivity() {
                 val targetNorm = norm
                 val answeredByMain = AtomicBoolean(false)
 
-                // اگر روی auto یا gemini است، برای جلوگیری از تاخیر، یک پیش‌نمایش فوری (~200ms) نشان بده و بعد با جمینای ارتقا بده
+                // اگر روی Gemini است و ظرف 650ms جواب نرسید، پیش‌نمایش محاوره‌ای سریع نشان بده و به محض رسیدن جمینای جایگزین کن
                 if (engSnapshot == "gemini") {
                     previewTransJob = lifecycleScope.launch(Dispatchers.IO) {
-                        delay(260)
+                        delay(650)
                         if (answeredByMain.get() || lastOcrNorm != targetNorm) return@launch
                         val fast = SubtitleTranslator.translateFastPreview(joined)
                         if (fast != null && fast.first.isNotBlank() && !answeredByMain.get()) {
@@ -333,7 +357,12 @@ class PlayerActivity : ComponentActivity() {
                         answeredByMain.set(true)
                         if (liveTransCache.size > 600) liveTransCache.clear()
                         liveTransCache[cacheKey] = fa
-                        activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(usedEng.substringAfter(":"))} ✓"
+                        val cleanEng = usedEng.substringAfter(":")
+                        activeEngineStatus = if (engSnapshot == "gemini" && cleanEng != "gemini") {
+                            "جمینای در دسترس نبود → پشتیبان: ${SubtitleTranslator.engineLabel(cleanEng)}"
+                        } else {
+                            "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
+                        }
                         withContext(Dispatchers.Main) {
                             if (persianSubEnabled && lastOcrNorm == targetNorm) {
                                 showLivePersianSub(fa)
