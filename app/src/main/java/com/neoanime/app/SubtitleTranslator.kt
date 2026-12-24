@@ -1,5 +1,6 @@
 package com.neoanime.app
 
+import android.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,6 +25,7 @@ object SubtitleTranslator {
 
     val ENGINES = listOf(
         "auto" to "خودکار (سریع و تمیز — بدون تاخیر)",
+        "audio_ai" to "تشخیص صدای ژاپنی/انگلیسی ← فارسی (جدید)",
         "gemini" to "Gemini AI (هوش مصنوعی از پنل)",
         "microsoft" to "Microsoft / Edge (رایگان و روان)",
         "google" to "Google Translate (رایگان)",
@@ -40,6 +42,31 @@ object SubtitleTranslator {
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
         .build()
+
+    // ارسال کلیپ صوتی استخراج‌شده از پلیر (WAV) برای تشخیص زبان ژاپنی/انگلیسی و ترجمه مستقیم به فارسی
+    fun translateAudioWav(wavBytes: ByteArray): Pair<String, String> {
+        return try {
+            val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+            val body = JSONObject().put("audio_b64", b64)
+            val req = Request.Builder()
+                .url("${RemoteConfig.panelBaseUrl()}/api/translate-audio")
+                .post(body.toString().toRequestBody(JSON_MEDIA))
+                .header("User-Agent", AnimeScraper.UA)
+                .build()
+            fastHttp.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                if (!resp.isSuccessful) {
+                    return "" to ("err:" + obj.optString("detail", "HTTP ${resp.code}"))
+                }
+                val tr = obj.optString("translated", "").trim()
+                val used = obj.optString("engine", "audio_ai").trim()
+                tr to used
+            }
+        } catch (e: Exception) {
+            "" to ("err:" + (e.message ?: "network"))
+        }
+    }
 
     // دریافت و ترجمه دسته‌ای زیرنویس اصلی قسمت (VTT/SRT/ASS) با سینک دقیق 0ms
     fun fetchSyncedPersianCues(

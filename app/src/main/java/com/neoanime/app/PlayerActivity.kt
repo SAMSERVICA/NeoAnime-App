@@ -23,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -40,11 +41,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.google.mlkit.vision.common.InputImage
@@ -57,9 +64,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+@androidx.annotation.OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaPlayer: MediaPlayer? = null
@@ -71,7 +82,21 @@ class PlayerActivity : ComponentActivity() {
     private var loadingOverlayRef: View? = null
     private var rootFrameRef: FrameLayout? = null
     private var topBarRef: LinearLayout? = null
+    private var drawerHandleRef: TextView? = null
+    private var drawerOpen = false
+    private var drawerPanelWidthPx = 0f
     private var subToggleBtnRef: TextView? = null
+
+    // استخراج زنده صدا از ExoPlayer برای تشخیص زبان ژاپنی/انگلیسی ← زیرنویس فارسی
+    private val audioBufLock = Any()
+    private val audioPcmOut = ByteArrayOutputStream()
+    @Volatile private var audioSampleRate = 48000
+    @Volatile private var audioChannels = 2
+    @Volatile private var audioEncoding = C.ENCODING_PCM_16BIT
+    private var audioHasSpeech = false
+    private var audioSilenceSamples = 0
+    private val audioReqBusy = AtomicBoolean(false)
+    private var audioTransJob: Job? = null
     private var liveSubBoxRef: TextView? = null
 
     private var mpControlsOverlay: LinearLayout? = null
@@ -121,6 +146,173 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private val autoCloseDrawerRunnable = Runnable {
+        setDrawerOpen(false)
+    }
+
+    private val hideAudioSubRunnable = Runnable {
+        if (selectedEngine == "audio_ai") {
+            liveSubBoxRef?.visibility = View.GONE
+        }
+    }
+
+    private fun setDrawerOpen(open: Boolean) {
+        drawerOpen = open
+        val wrap = topBarRef ?: return
+        val targetX = if (open) 0f else drawerPanelWidthPx
+        wrap.animate().cancel()
+        wrap.animate().translationX(targetX).setDuration(220).start()
+        drawerHandleRef?.apply {
+            text = if (open) "›" else "‹"
+            alpha = if (open) 1f else 0.55f
+        }
+        mainHandler.removeCallbacks(autoCloseDrawerRunnable)
+        if (open) {
+            mainHandler.postDelayed(autoCloseDrawerRunnable, 6000)
+        }
+    }
+
+    private fun buildWavBytes(pcm16Mono: ByteArray, sampleRate: Int): ByteArray {
+        val dataSize = pcm16Mono.size
+        val byteRate = sampleRate * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(1) // Mono
+            putInt(sampleRate)
+            putInt(byteRate)
+            putShort(2) // BlockAlign
+            putShort(16) // BitsPerSample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataSize)
+        }.array()
+        val out = ByteArray(44 + dataSize)
+        System.arraycopy(header, 0, out, 0, 44)
+        System.arraycopy(pcm16Mono, 0, out, 44, dataSize)
+        return out
+    }
+
+    private fun dispatchAudioClipForTranslation(pcmData: ByteArray, outSampleRate: Int) {
+        if (!persianSubEnabled || selectedEngine != "audio_ai") return
+        if (pcmData.size < outSampleRate * 2) return
+        if (!audioReqBusy.compareAndSet(false, true)) return
+
+        val wavBytes = buildWavBytes(pcmData, outSampleRate)
+        audioTransJob = lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val (fa, used) = SubtitleTranslator.translateAudioWav(wavBytes)
+                if (fa.isNotBlank() && persianSubEnabled && selectedEngine == "audio_ai") {
+                    val label = when {
+                        used.contains("groq", true) -> "تشخیص صدا فعال (Groq Whisper) ✓"
+                        used.contains("gemini", true) -> "تشخیص صدا فعال (Gemini Audio) ✓"
+                        else -> "تشخیص صدا فعال ✓"
+                    }
+                    activeEngineStatus = label
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed && persianSubEnabled && selectedEngine == "audio_ai") {
+                            showLivePersianSub(fa)
+                            mainHandler.removeCallbacks(hideAudioSubRunnable)
+                            mainHandler.postDelayed(hideAudioSubRunnable, 4500)
+                        }
+                    }
+                } else if (used.startsWith("err:")) {
+                    activeEngineStatus = "خطای تشخیص صدا: ${used.removePrefix("err:").take(65)}"
+                }
+            } finally {
+                audioReqBusy.set(false)
+            }
+        }
+    }
+
+    private fun createAudioTeeProcessor(): TeeAudioProcessor {
+        return TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
+            override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+                synchronized(audioBufLock) {
+                    audioSampleRate = sampleRateHz.coerceAtLeast(8000)
+                    audioChannels = channelCount.coerceAtLeast(1)
+                    audioEncoding = encoding
+                    audioPcmOut.reset()
+                    audioHasSpeech = false
+                    audioSilenceSamples = 0
+                }
+            }
+
+            override fun handleBuffer(buffer: ByteBuffer) {
+                if (!persianSubEnabled || selectedEngine != "audio_ai") return
+                if (audioEncoding != C.ENCODING_PCM_16BIT) return
+                val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                val remaining = dup.remaining()
+                if (remaining < 4) return
+
+                val ch = audioChannels.coerceAtLeast(1)
+                val srcSr = audioSampleRate.coerceAtLeast(8000)
+                val step = (srcSr / 16000).coerceAtLeast(1)
+                val outSr = srcSr / step
+                val frameBytes = ch * 2
+                val totalFrames = remaining / frameBytes
+                if (totalFrames <= 0) return
+
+                var sumSq = 0.0
+                var outCount = 0
+                val localOut = ByteArray((totalFrames / step + 2) * 2)
+                var pos = 0
+
+                var fIdx = 0
+                while (fIdx < totalFrames) {
+                    val baseOffset = dup.position() + fIdx * frameBytes
+                    var acc = 0
+                    for (c in 0 until ch) {
+                        acc += dup.getShort(baseOffset + c * 2).toInt()
+                    }
+                    val mono = (acc / ch).coerceIn(-32768, 32767)
+                    sumSq += mono.toDouble() * mono.toDouble()
+                    localOut[pos++] = (mono and 0xFF).toByte()
+                    localOut[pos++] = ((mono shr 8) and 0xFF).toByte()
+                    outCount++
+                    fIdx += step
+                }
+                if (outCount == 0) return
+
+                val rms = kotlin.math.sqrt(sumSq / outCount)
+                val isVoice = rms > 380.0
+                var clipToSend: ByteArray? = null
+
+                synchronized(audioBufLock) {
+                    if (isVoice) {
+                        audioHasSpeech = true
+                        audioSilenceSamples = 0
+                        audioPcmOut.write(localOut, 0, pos)
+                    } else if (audioHasSpeech) {
+                        audioSilenceSamples += outCount
+                        audioPcmOut.write(localOut, 0, pos)
+                    }
+
+                    val curBytes = audioPcmOut.size()
+                    val minPauseBytes = (outSr * 2 * 1.35).toInt()
+                    val maxClipBytes = (outSr * 2 * 3.8).toInt()
+                    val pauseLimitSamples = (outSr * 0.42).toInt()
+
+                    if (audioHasSpeech && ((curBytes >= minPauseBytes && audioSilenceSamples >= pauseLimitSamples) || curBytes >= maxClipBytes)) {
+                        clipToSend = audioPcmOut.toByteArray()
+                        audioPcmOut.reset()
+                        audioHasSpeech = false
+                        audioSilenceSamples = 0
+                    } else if (curBytes > outSr * 2 * 5) {
+                        audioPcmOut.reset()
+                        audioHasSpeech = false
+                        audioSilenceSamples = 0
+                    }
+                }
+
+                clipToSend?.let { dispatchAudioClipForTranslation(it, outSr) }
+            }
+        })
+    }
+
     private val mpProgressRunnable = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
@@ -145,7 +337,7 @@ class PlayerActivity : ComponentActivity() {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
                 val cues = syncedCues
-                if (persianSubEnabled && cues.isNotEmpty()) {
+                if (persianSubEnabled && selectedEngine != "audio_ai" && cues.isNotEmpty()) {
                     val posMs: Long = when {
                         playerViewRef?.visibility == View.VISIBLE && exoPlayer != null -> exoPlayer?.currentPosition ?: -1L
                         mpTextureViewRef?.visibility == View.VISIBLE && mpPrepared && mediaPlayer != null -> (mediaPlayer?.currentPosition ?: -1).toLong()
@@ -167,10 +359,25 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun startSyncedSubtitleLoad(subUrlOverride: String? = null, forceReload: Boolean = false) {
+        val eng = selectedEngine
+        if (eng == "audio_ai") {
+            syncedFetchJob?.cancel()
+            syncedCues = emptyList()
+            synchronized(audioBufLock) {
+                audioPcmOut.reset()
+                audioHasSpeech = false
+                audioSilenceSamples = 0
+            }
+            activeEngineStatus = if (activePlayerMode == 0) {
+                "تشخیص صدای ژاپنی/انگلیسی فعال ✓ (در حال گوش دادن...)"
+            } else {
+                "تشخیص صدا روی پلیر داخلی ۱ (ExoPlayer) فعال است"
+            }
+            return
+        }
         if (!forceReload && !syncedFetchStarted.compareAndSet(false, true)) return
         val animeTitle = intent.getStringExtra("anime_title") ?: intent.getStringExtra("title") ?: ""
         val epNum = intent.getStringExtra("episode_num") ?: "1"
-        val eng = selectedEngine
         val targetSubUrl = subUrlOverride ?: interceptedSubUrl ?: AnimeScraper.lastResolvedSubUrl
         syncedFetchJob?.cancel()
         syncedFetchJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -192,7 +399,7 @@ class PlayerActivity : ComponentActivity() {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
                 // فقط زمانی که زیرنویس سینک‌شده موجود نباشد از OCR پشتیبان استفاده کن
-                if (persianSubEnabled && syncedCues.isEmpty()) {
+                if (persianSubEnabled && selectedEngine != "audio_ai" && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
                 mainHandler.postDelayed(this, 150)
@@ -1153,38 +1360,114 @@ class PlayerActivity : ComponentActivity() {
         )
         root.addView(loadingOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        val topBar = LinearLayout(this).apply {
+        // منوی کشویی کناری (به جای دکمه‌های ثابت روی تصویر) با پشتیبانی از کشیدن (Swipe) و لمس
+        val panelWidthDp = 162
+        drawerPanelWidthPx = dp(panelWidthDp).toFloat()
+
+        val drawerWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            translationX = drawerPanelWidthPx
         }.also { topBarRef = it }
 
+        val drawerHandle = TextView(this).apply {
+            text = "‹"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            alpha = 0.55f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B8141824"))
+                cornerRadii = floatArrayOf(
+                    dp(14).toFloat(), dp(14).toFloat(),
+                    0f, 0f,
+                    0f, 0f,
+                    dp(14).toFloat(), dp(14).toFloat()
+                )
+                setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+            }
+            isClickable = true
+            isFocusable = true
+        }.also { drawerHandleRef = it }
+
+        val drawerPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(10), dp(12), dp(10), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#E6171C2A"), Color.parseColor("#DE0E121D"))
+            ).apply {
+                cornerRadii = floatArrayOf(
+                    dp(16).toFloat(), dp(16).toFloat(),
+                    0f, 0f,
+                    0f, 0f,
+                    dp(16).toFloat(), dp(16).toFloat()
+                )
+                setStroke(dp(1), Color.parseColor("#4DFFFFFF"))
+            }
+        }
+
         val pickerBtn = makeUniformTopButton("پلیرها", "#E6FF6B1A") {
+            setDrawerOpen(false)
             showPlayerPickerDialog(playerView, mpTextureView, loadingOverlay)
         }
         val subToggleBtn = makeUniformTopButton("مترجم فارسی ✓", "#D9228B4E") {
+            setDrawerOpen(false)
             showSubtitleGlassDialog()
         }.also { subToggleBtnRef = it }
-        val dlBtn = makeUniformTopButton("⬇ دانلود", "#B8141824") {
+        val dlBtn = makeUniformTopButton("⬇ دانلود", "#CC1E2436") {
+            setDrawerOpen(false)
             triggerDownloadFlow()
         }
 
-        fun gapView(): View = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(1))
-        }
-
-        topBar.addView(pickerBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
-        topBar.addView(gapView())
-        topBar.addView(subToggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
-        topBar.addView(gapView())
-        topBar.addView(dlBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
+        drawerPanel.addView(pickerBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply { bottomMargin = dp(8) })
+        drawerPanel.addView(subToggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply { bottomMargin = dp(8) })
+        drawerPanel.addView(dlBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
         updateSubToggleUi()
 
-        root.addView(
-            topBar,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-                setMargins(dp(20), dp(18), dp(20), 0)
+        var dragDownRawX = 0f
+        var dragStartTransX = 0f
+        var dragMoved = false
+        val drawerTouchListener = View.OnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragDownRawX = ev.rawX
+                    dragStartTransX = drawerWrapper.translationX
+                    dragMoved = false
+                    drawerWrapper.animate().cancel()
+                    mainHandler.removeCallbacks(autoCloseDrawerRunnable)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - dragDownRawX
+                    if (kotlin.math.abs(dx) > dp(6)) dragMoved = true
+                    val nextX = (dragStartTransX + dx).coerceIn(0f, drawerPanelWidthPx)
+                    drawerWrapper.translationX = nextX
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!dragMoved) {
+                        setDrawerOpen(!drawerOpen)
+                    } else {
+                        val shouldOpen = drawerWrapper.translationX < drawerPanelWidthPx * 0.55f
+                        setDrawerOpen(shouldOpen)
+                    }
+                    true
+                }
+                else -> false
             }
+        }
+        drawerHandle.setOnTouchListener(drawerTouchListener)
+
+        drawerWrapper.addView(drawerHandle, LinearLayout.LayoutParams(dp(28), dp(72)))
+        drawerWrapper.addView(drawerPanel, LinearLayout.LayoutParams(dp(panelWidthDp), LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        root.addView(
+            drawerWrapper,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.RIGHT)
         )
 
         setContentView(root)
@@ -1218,7 +1501,21 @@ class PlayerActivity : ComponentActivity() {
                     .setAllowCrossProtocolRedirects(true)
                     .setDefaultRequestProperties(safeHeaders)
 
-                val player = ExoPlayer.Builder(this@PlayerActivity)
+                val audioTee = createAudioTeeProcessor()
+                val renderersFactory = object : DefaultRenderersFactory(this@PlayerActivity) {
+                    override fun buildAudioSink(
+                        context: Context,
+                        enableFloatOutput: Boolean,
+                        enableAudioTrackPlaybackParams: Boolean
+                    ): AudioSink {
+                        return DefaultAudioSink.Builder(context)
+                            .setEnableFloatOutput(enableFloatOutput)
+                            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                            .setAudioProcessorChain(DefaultAudioSink.DefaultAudioProcessorChain(audioTee))
+                            .build()
+                    }
+                }
+                val player = ExoPlayer.Builder(this@PlayerActivity, renderersFactory)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
                     .build()
                     .also { exoPlayer = it }
