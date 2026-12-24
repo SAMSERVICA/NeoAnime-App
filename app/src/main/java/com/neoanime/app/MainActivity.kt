@@ -14,8 +14,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
@@ -298,6 +300,7 @@ fun KuroStreamApp() {
             typeOverride: String = selType.first,
             orderOverride: String = selOrder.first
         ) {
+            if (append && (loading || !hasMorePages)) return
             scope.launch {
                 loading = true
                 searchEmptyMsg = null
@@ -1234,42 +1237,76 @@ private fun SearchTabView(
                     }
                 }
             } else if (searchResults.isNotEmpty()) {
+                val gridState = rememberLazyGridState()
+                val shouldLoadMore by remember(searchResults.size, hasMorePages, loading) {
+                    derivedStateOf {
+                        val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                        hasMorePages && !loading && searchResults.size >= 6 && lastVisible >= searchResults.size - 4
+                    }
+                }
+                LaunchedEffect(shouldLoadMore) {
+                    if (shouldLoadMore) {
+                        onExecuteSearch(currentPage + 1, true)
+                    }
+                }
+
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Fixed(2),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(searchResults) { anime ->
+                    items(searchResults, key = { it.url }) { anime ->
                         NeoAnimeCard(anime, palette, Modifier.fillMaxWidth()) { onOpenAnime(anime) }
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                if (hasMorePages) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
-                            .clickable(enabled = !loading) { onExecuteSearch(currentPage + 1, true) }
-                            .padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            if (loading) "در حال بارگذاری..." else "بارگذاری بیشتر (صفحه ${currentPage + 1})",
-                            color = Color(0xFF111111),
-                            fontWeight = FontWeight.Black,
-                            fontSize = 13.sp
-                        )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .neoSurface(palette.paper, palette.line, palette.shadow, 2.dp, 2.dp)
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("پایان لیست (${searchResults.size} انیمه)", color = palette.muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Spacer(Modifier.height(4.dp))
+                        when {
+                            loading -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(color = palette.accent, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("در حال بارگذاری انیمه‌های بیشتر...", color = palette.ink, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                }
+                            }
+                            hasMorePages -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                        .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                                        .clickable { onExecuteSearch(currentPage + 1, true) }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "بارگذاری بیشتر (نمایش ${searchResults.size} انیمه)",
+                                        color = Color(0xFF111111),
+                                        fontWeight = FontWeight.Black,
+                                        fontSize = 12.5.sp
+                                    )
+                                }
+                            }
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                        .neoSurface(palette.paper, palette.line, palette.shadow, 2.dp, 2.dp)
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("پایان لیست (${searchResults.size} انیمه)", color = palette.muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+                        }
                     }
                 }
             }

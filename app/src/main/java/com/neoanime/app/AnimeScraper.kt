@@ -25,6 +25,7 @@ data class AnimeItem(
 )
 
 data class EpisodeItem(val url: String, val number: String, val title: String)
+data class StreamCandidate(val url: String, val referer: String, val isDirect: Boolean = true)
 
 data class AnimeDetail(
     val url: String,
@@ -179,22 +180,21 @@ object AnimeScraper {
         )
     }
 
-    private fun resolveAllAnimeEpisode(epUri: String): Triple<String?, String, String> {
+    private fun resolveAllAnimeStreams(showId: String, epNum: String): List<StreamCandidate> {
         lastResolvedSubUrl = null
-        val parts = epUri.removePrefix("allanime-ep://").split("/", limit = 2)
-        if (parts.size < 2) return Triple(null, epUri, ALLANIME_REF)
-        val showId = parts[0]
-        val epNum = parts[1]
         val gql = "query(\$showId: String!, \$translationType: VaildTranslationTypeEnumType!, \$episodeString: String!) { episode(showId: \$showId translationType: \$translationType episodeString: \$episodeString) { episodeString sourceUrls } }"
         val vars = org.json.JSONObject()
             .put("showId", showId)
             .put("translationType", "sub")
             .put("episodeString", epNum)
-        val root = allAnimeGql(gql, vars) ?: return Triple(null, epUri, ALLANIME_REF)
+        val root = allAnimeGql(gql, vars) ?: return emptyList()
         val srcs = root.optJSONObject("data")?.optJSONObject("episode")?.optJSONArray("sourceUrls")
-            ?: return Triple(null, epUri, ALLANIME_REF)
+            ?: return emptyList()
 
-        var fallbackEmbed: String? = null
+        val directs = ArrayList<StreamCandidate>()
+        val embeds = ArrayList<StreamCandidate>()
+        val seen = HashSet<String>()
+
         for (i in 0 until srcs.length()) {
             val item = srcs.optJSONObject(i) ?: continue
             val rawUrl = item.optString("sourceUrl", "").trim()
@@ -203,15 +203,15 @@ object AnimeScraper {
             if (decoded.startsWith("/apivtwo/clock")) {
                 val jsonUrl = "https://allanime.day" + decoded.replace("/clock?", "/clock.json?").replace(Regex("/clock$"), "/clock.json")
                 try {
-                    val body = fetchText(jsonUrl, ALLANIME_REF)
+                    val body = fetchTextFast(jsonUrl, ALLANIME_REF)
                     val obj = org.json.JSONObject(body)
                     val links = obj.optJSONArray("links") ?: continue
                     for (j in 0 until links.length()) {
                         val lk = links.optJSONObject(j) ?: continue
                         val streamUrl = lk.optString("link", "").trim()
-                        if (!streamUrl.startsWith("http")) continue
+                        if (!streamUrl.startsWith("http") || !seen.add(streamUrl)) continue
                         val subs = lk.optJSONArray("subtitles")
-                        if (subs != null) {
+                        if (subs != null && lastResolvedSubUrl == null) {
                             for (k in 0 until subs.length()) {
                                 val so = subs.optJSONObject(k) ?: continue
                                 val lang = so.optString("lang", "").lowercase()
@@ -222,21 +222,84 @@ object AnimeScraper {
                                 }
                             }
                         }
-                        if (streamUrl.contains(".m3u8", true) || streamUrl.contains(".mp4", true) || lk.optBoolean("hls", false) || lk.optBoolean("mp4", false)) {
-                            return Triple(streamUrl, streamUrl, ALLANIME_REF)
+                        val isDir = streamUrl.contains(".m3u8", true) || streamUrl.contains(".mp4", true) ||
+                            lk.optBoolean("hls", false) || lk.optBoolean("mp4", false)
+                        if (isDir) {
+                            // اولویت با لینک‌های HLS (.m3u8) و سرورهای پایدارتر
+                            if (streamUrl.contains(".m3u8", true) && !streamUrl.contains("fast4speed", true)) {
+                                directs.add(0, StreamCandidate(streamUrl, ALLANIME_REF, true))
+                            } else {
+                                directs.add(StreamCandidate(streamUrl, ALLANIME_REF, true))
+                            }
+                        } else {
+                            embeds.add(StreamCandidate(streamUrl, ALLANIME_REF, false))
                         }
-                        if (fallbackEmbed == null) fallbackEmbed = streamUrl
                     }
                 } catch (_: Exception) {
                 }
-            } else if (decoded.startsWith("http")) {
+            } else if (decoded.startsWith("http") && seen.add(decoded)) {
                 if (decoded.contains(".m3u8", true) || decoded.contains(".mp4", true)) {
-                    return Triple(decoded, decoded, ALLANIME_REF)
+                    directs.add(StreamCandidate(decoded, ALLANIME_REF, true))
+                } else {
+                    embeds.add(StreamCandidate(decoded, ALLANIME_REF, false))
                 }
-                if (fallbackEmbed == null) fallbackEmbed = decoded
             }
         }
-        return Triple(null, fallbackEmbed ?: epUri, ALLANIME_REF)
+        return directs + embeds
+    }
+
+    private fun resolveAllAnimeEpisode(epUri: String): Triple<String?, String, String> {
+        val parts = epUri.removePrefix("allanime-ep://").split("/", limit = 2)
+        if (parts.size < 2) return Triple(null, epUri, ALLANIME_REF)
+        val cands = resolveAllAnimeStreams(parts[0], parts[1])
+        val firstDirect = cands.firstOrNull { it.isDirect }
+        if (firstDirect != null) return Triple(firstDirect.url, firstDirect.url, firstDirect.referer)
+        val firstEmbed = cands.firstOrNull()
+        return Triple(null, firstEmbed?.url ?: epUri, firstEmbed?.referer ?: ALLANIME_REF)
+    }
+
+    private fun bestAllAnimeMatchId(animeTitle: String): String? {
+        val clean = animeTitle.replace(Regex("[^a-zA-Z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        if (clean.length < 2) return null
+        val targetWords = clean.lowercase().split(" ").filter { it.length >= 2 }.toSet()
+        val queries = linkedSetOf(clean)
+        if (clean.split(" ").size > 4) queries.add(clean.split(" ").take(4).joinToString(" "))
+
+        for (q in queries) {
+            val results = try { searchAllAnime(q, page = 1, limit = 8) } catch (_: Exception) { emptyList() }
+            if (results.isEmpty()) continue
+            var bestId: String? = null
+            var bestScore = 0f
+            for (r in results) {
+                val rClean = r.title.replace(Regex("[^a-zA-Z0-9\\s]"), " ").lowercase()
+                val rWords = rClean.split(" ").filter { it.length >= 2 }.toSet()
+                if (rWords.isEmpty() || targetWords.isEmpty()) continue
+                val common = targetWords.intersect(rWords).size
+                val score = common.toFloat() / minOf(targetWords.size, rWords.size).coerceAtLeast(1)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = r.url.removePrefix("allanime://")
+                }
+            }
+            if (bestId != null && bestScore >= 0.55f) return bestId
+        }
+        return null
+    }
+
+    suspend fun resolveFallbackStreamsFromAllAnime(animeTitle: String, episodeNum: String): List<StreamCandidate> = withContext(Dispatchers.IO) {
+        try {
+            val showId = bestAllAnimeMatchId(animeTitle) ?: return@withContext emptyList()
+            val epClean = episodeNum.trim().ifBlank { "1" }
+            val cands = resolveAllAnimeStreams(showId, epClean)
+            if (cands.isNotEmpty()) return@withContext cands
+            val asInt = epClean.toFloatOrNull()?.toInt()?.toString()
+            if (asInt != null && asInt != epClean) {
+                return@withContext resolveAllAnimeStreams(showId, asInt)
+            }
+            emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     fun updateSources(newSources: List<String>) {
@@ -602,6 +665,11 @@ object AnimeScraper {
         emptyList()
     }
 
+    private fun isJunkVideoUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return listOf("ads", "adserver", "banner", "promo", "trailer", "preview", "doubleclick", "popads", "sample").any { low.contains(it) }
+    }
+
     private fun extractEpisodesFromSeriesDoc(doc: org.jsoup.nodes.Document, seriesUrl: String): List<EpisodeItem> {
         val cleanDoc = doc.clone()
         cleanDoc.select("aside, #sidebar, .sidebar, footer, header, nav, .related, .recommended").remove()
@@ -609,32 +677,53 @@ object AnimeScraper {
         val slug = extractSeriesSlug(seriesUrl)
         val byNumber = LinkedHashMap<String, EpisodeItem>()
 
+        fun addEp(epUrl: String, numRaw: String) {
+            if (!epUrl.startsWith("http")) return
+            val numVal = numRaw.toFloatOrNull() ?: return
+            if (numVal <= 0f || numVal > 2000f) return
+            val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
+            if (!byNumber.containsKey(norm)) {
+                byNumber[norm] = EpisodeItem(epUrl, norm, "")
+            }
+        }
+
+        // 1. همیشه اول لیست کامل قسمت‌ها (.eplister / .episodelist / #episode_related) را استخراج کن (بدون شرط isEmpty!)
+        for (a in cleanDoc.select(".eplister ul li a, .eplister a, .episodelist ul li a, #episode_related li a, .episodes a, .ss-list a, .ep-item, .bixbox .bxcl li a")) {
+            val epUrl = a.absUrl("href").trim()
+            if (!epUrl.startsWith("http")) continue
+            val m = Regex("-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(epUrl)
+                ?: Regex("\\b(?:ep|episode)\\s*(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(a.text())
+                ?: Regex("\\d+(?:\\.\\d+)?").find(a.attr("data-number").ifBlank { a.selectFirst(".epl-num, .name")?.text() ?: a.text() })
+                ?: continue
+            addEp(epUrl, m.groupValues.last())
+        }
+
+        // 2. لینک‌های منطبق با اسلاگ سریال را هم ادغام کن تا هیچ قسمتی جا نماند
         if (!slug.isNullOrBlank()) {
             val epRegex = Regex("/${Regex.escape(slug)}-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE)
             for (a in cleanDoc.select("a[href]")) {
                 val epUrl = a.absUrl("href").trim()
                 val m = epRegex.find(epUrl) ?: continue
-                val numVal = m.groupValues[1].toFloatOrNull() ?: continue
-                if (numVal <= 0f || numVal > 2000f) continue
-                val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
-                if (!byNumber.containsKey(norm)) {
-                    byNumber[norm] = EpisodeItem(epUrl, norm, "")
-                }
+                addEp(epUrl, m.groupValues[1])
             }
         }
 
-        if (byNumber.isEmpty()) {
-            for (a in cleanDoc.select(".eplister ul li a, .episodelist ul li a, #episode_related li a, .episodes a, .ss-list a, .ep-item")) {
-                val epUrl = a.absUrl("href").trim()
-                if (!epUrl.startsWith("http")) continue
-                val m = Regex("-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(epUrl)
-                    ?: Regex("\\d+(?:\\.\\d+)?").find(a.attr("data-number").ifBlank { a.selectFirst(".epl-num, .name")?.text() ?: a.text() })
-                    ?: continue
-                val numVal = m.groupValues.last().toFloatOrNull() ?: continue
-                if (numVal <= 0f || numVal > 2000f) continue
-                val norm = if (numVal == numVal.toInt().toFloat()) numVal.toInt().toString() else numVal.toString()
-                if (!byNumber.containsKey(norm)) {
-                    byNumber[norm] = EpisodeItem(epUrl, norm, "")
+        // 3. اگر سایت از قالب GogoAnime (movie_id + ajax load-list-episode) استفاده می‌کند، لیست کامل قسمت‌ها را از AJAX بگیر
+        if (byNumber.size <= 1) {
+            val movieId = doc.selectFirst("input#movie_id, input.movie_id")?.attr("value")?.trim()
+            if (!movieId.isNullOrBlank()) {
+                try {
+                    val ajaxHtml = fetchTextFast("https://ajax.gogocdn.net/ajax/load-list-episode?ep_start=0&ep_end=2000&id=$movieId", seriesUrl)
+                    val origin = Regex("^https?://[^/]+").find(seriesUrl)?.value ?: ""
+                    val ajaxDoc = Jsoup.parse(ajaxHtml, origin)
+                    for (a in ajaxDoc.select("a[href]")) {
+                        val epUrl = a.absUrl("href").trim()
+                        val m = Regex("-episode-(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(epUrl)
+                            ?: Regex("\\d+(?:\\.\\d+)?").find(a.text())
+                            ?: continue
+                        addEp(epUrl, m.groupValues.last())
+                    }
+                } catch (_: Exception) {
                 }
             }
         }
@@ -666,6 +755,31 @@ object AnimeScraper {
             }
         }
 
+        // اگر لیست قسمت‌های سایت ناقص بود (مثلاً فقط قسمت ۱۱ آمده و قسمت ۱ تا ۱۰ نیست)، خودکار از AllAnime تکمیل کن!
+        val minEp = eps.mapNotNull { it.number.toFloatOrNull() }.minOrNull() ?: 0f
+        val maxEp = eps.mapNotNull { it.number.toFloatOrNull() }.maxOrNull() ?: 0f
+        val looksIncomplete = eps.size <= 1 || (minEp > 1.5f) || (maxEp >= 4f && eps.size < (maxEp * 0.6f).toInt())
+        if (looksIncomplete) {
+            try {
+                val aaId = bestAllAnimeMatchId(finalTitle)
+                if (!aaId.isNullOrBlank()) {
+                    val aaDetail = getAllAnimeDetail(aaId, item)
+                    if (aaDetail.episodes.isNotEmpty()) {
+                        val mergedMap = LinkedHashMap<String, EpisodeItem>()
+                        // قسمت‌های سایت اصلی را نگه دار، ولی هر قسمتی که در سایت اصلی نیست از AllAnime کامل کن
+                        eps.forEach { mergedMap[it.number] = it }
+                        aaDetail.episodes.forEach { aaEp ->
+                            if (!mergedMap.containsKey(aaEp.number)) {
+                                mergedMap[aaEp.number] = aaEp
+                            }
+                        }
+                        eps = mergedMap.values.sortedBy { it.number.toFloatOrNull() ?: 9999f }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
         if (eps.isEmpty() && item.url.startsWith("http")) {
             eps = listOf(EpisodeItem(item.url, "1", "پخش"))
         }
@@ -692,7 +806,11 @@ object AnimeScraper {
 
         try {
             val html = fetchText(epUrl, epUrl)
-            direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(html)?.value
+            direct = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?")
+                .findAll(html)
+                .map { it.value }
+                .firstOrNull { !isJunkVideoUrl(it) }
+
             val doc = Jsoup.parse(html, epUrl)
 
             val iframe = doc.selectFirst(".player-embed iframe, #pembed iframe, .video-content iframe, iframe[src], iframe[data-src]")
@@ -729,14 +847,17 @@ object AnimeScraper {
                 if (embedUrl.contains("/play/")) {
                     val streamCandidate = embedUrl.replace("/play/", "/stream/")
                     val resolved = resolveDirectVideoUrl(streamCandidate, embedUrl)
-                    if (!resolved.isNullOrBlank()) {
+                    if (!resolved.isNullOrBlank() && !isJunkVideoUrl(resolved)) {
                         direct = resolved
                         bestReferer = embedUrl
                     }
                 }
                 if (direct.isNullOrBlank()) {
                     val embHtml = fetchText(embedUrl, epUrl)
-                    val directInEmbed = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?").find(embHtml)?.value
+                    val directInEmbed = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?")
+                        .findAll(embHtml)
+                        .map { it.value }
+                        .firstOrNull { !isJunkVideoUrl(it) }
                     if (!directInEmbed.isNullOrBlank()) {
                         direct = directInEmbed
                         bestReferer = embedUrl
@@ -744,7 +865,7 @@ object AnimeScraper {
                         val streamUrl = Regex("https?://[^\"'\\s<>]+/stream/[^\"'\\s<>]+").find(embHtml)?.value
                         if (!streamUrl.isNullOrBlank()) {
                             val resolved = resolveDirectVideoUrl(streamUrl, embedUrl)
-                            if (!resolved.isNullOrBlank()) {
+                            if (!resolved.isNullOrBlank() && !isJunkVideoUrl(resolved)) {
                                 direct = resolved
                                 bestReferer = embedUrl
                             }

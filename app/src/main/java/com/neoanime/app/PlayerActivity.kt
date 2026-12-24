@@ -127,6 +127,11 @@ class PlayerActivity : ComponentActivity() {
     @Volatile private var capturedReferer: String? = null
     @Volatile private var capturedOrigin: String? = null
     @Volatile private var currentEmbedUrl: String? = null
+    private val failedStreamUrls = ConcurrentHashMap.newKeySet<String>()
+    private val backupStreamQueue = ArrayDeque<StreamCandidate>()
+    private val triedAllAnimeBackup = AtomicBoolean(false)
+    private val triedEmbedWebFallback = AtomicBoolean(false)
+    private var playNativeCallback: ((String, Map<String, String>) -> Unit)? = null
 
     private var textRecognizer: TextRecognizer? = null
     private var activeTransJob: Job? = null
@@ -944,6 +949,88 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun switchToBuiltInWebPlayer(embedTarget: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            activePlayerMode = 2
+            exoPlayer?.playWhenReady = false
+            releaseMediaPlayer()
+            mpControlsOverlay?.visibility = View.GONE
+            playerViewRef?.visibility = View.GONE
+            mpTextureViewRef?.visibility = View.GONE
+            loadingOverlayRef?.visibility = View.GONE
+            embedWebView?.apply {
+                visibility = View.VISIBLE
+                val ref = intent.getStringExtra("ep_url") ?: embedTarget
+                loadUrl(embedTarget, mapOf("Referer" to ref))
+            }
+            topBarRef?.bringToFront()
+            Toast.makeText(this, "پخش با پلیر وب داخلی فعال شد", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun triggerAutoPlaybackRecovery(failedUrl: String?) {
+        if (!failedUrl.isNullOrBlank()) failedStreamUrls.add(failedUrl)
+
+        // 1. اگر لینک مستقیم بعدی در صف پشتیبان هست، بلافاصله پخش کن
+        val nextQueued = synchronized(backupStreamQueue) {
+            var picked: StreamCandidate? = null
+            while (backupStreamQueue.isNotEmpty()) {
+                val c = backupStreamQueue.removeFirst()
+                if (c.isDirect && c.url !in failedStreamUrls) {
+                    picked = c
+                    break
+                }
+            }
+            picked
+        }
+        if (nextQueued != null) {
+            playNativeCallback?.invoke(nextQueued.url, mapOf("Referer" to nextQueued.referer))
+            return
+        }
+
+        // 2. اگر هنوز سرور پشتیبان AllAnime امتحان نشده، خودکار از روی نام انیمه و شماره قسمت سرور سالم پیدا کن
+        if (triedAllAnimeBackup.compareAndSet(false, true)) {
+            val animeTitle = intent.getStringExtra("anime_title") ?: intent.getStringExtra("title") ?: ""
+            val epNum = intent.getStringExtra("episode_num") ?: "1"
+            runOnUiThread {
+                Toast.makeText(this, "در حال تغییر خودکار به سرور پخش پشتیبان...", Toast.LENGTH_SHORT).show()
+            }
+            lifecycleScope.launch(Dispatchers.IO) {
+                val backups = AnimeScraper.resolveFallbackStreamsFromAllAnime(animeTitle, epNum)
+                    .filter { it.isDirect && it.url !in failedStreamUrls }
+                if (backups.isNotEmpty()) {
+                    synchronized(backupStreamQueue) {
+                        backups.drop(1).forEach { backupStreamQueue.addLast(it) }
+                    }
+                    val first = backups.first()
+                    playNativeCallback?.invoke(first.url, mapOf("Referer" to first.referer))
+                    return@launch
+                }
+                // اگر AllAnime هم لینک مستقیم نداشت، برو سراغ پلیر وب داخلی
+                val emb = currentEmbedUrl
+                if (!emb.isNullOrBlank() && emb.startsWith("http") && triedEmbedWebFallback.compareAndSet(false, true)) {
+                    switchToBuiltInWebPlayer(emb)
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@PlayerActivity, "پخش این قسمت از سرورهای موجود ناموفق بود", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            return
+        }
+
+        // 3. آخرین پشتیبان: پخش مستقیم داخل پلیر وب داخلی (WebView)
+        val emb = currentEmbedUrl
+        if (!emb.isNullOrBlank() && emb.startsWith("http") && triedEmbedWebFallback.compareAndSet(false, true)) {
+            switchToBuiltInWebPlayer(emb)
+        } else {
+            runOnUiThread {
+                Toast.makeText(this, "پخش این ویدیو ناموفق بود؛ از منوی پلیرها گزینه دیگری را امتحان کنید", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun switchToSecondaryInternalPlayer(
         streamUrl: String,
         playerView: PlayerView,
@@ -1008,7 +1095,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                     setOnErrorListener { _, _, _ ->
                         mpPrepared = false
-                        Toast.makeText(this@PlayerActivity, "پلیر داخلی ۲ نتوانست این ویدیو را پخش کند", Toast.LENGTH_SHORT).show()
+                        triggerAutoPlaybackRecovery(streamUrl)
                         true
                     }
                     prepareAsync()
@@ -1083,6 +1170,7 @@ class PlayerActivity : ComponentActivity() {
         val items = listOf(
             Triple("پلیر داخلی ۱ (ExoPlayer)", "▶", 0),
             Triple("پلیر داخلی ۲ (MediaPlayer)", "◉", 1),
+            Triple("پلیر وب داخلی (پشتیبان)", "WEB", 6),
             Triple("پلیر پیش‌فرض گوشی", "★", 2),
             Triple("MX Player", "MX", 3),
             Triple("VLC Player", "VLC", 4),
@@ -1136,6 +1224,14 @@ class PlayerActivity : ComponentActivity() {
                         }
                         4 -> if (!currentUrl.isNullOrBlank()) openInExternalPlayer(this@PlayerActivity, currentUrl, preferredPackage = "org.videolan.vlc")
                         5 -> if (!currentUrl.isNullOrBlank()) openInExternalPlayer(this@PlayerActivity, currentUrl, useChooser = true)
+                        6 -> {
+                            val target = currentEmbedUrl ?: intent.getStringExtra("ep_url")
+                            if (!target.isNullOrBlank() && target.startsWith("http")) {
+                                switchToBuiltInWebPlayer(target)
+                            } else {
+                                Toast.makeText(this@PlayerActivity, "لینک وب برای این قسمت در دسترس نیست", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
             }
@@ -1535,6 +1631,7 @@ class PlayerActivity : ComponentActivity() {
                             .build()
                     }
                 }
+                exoPlayer?.release()
                 val player = ExoPlayer.Builder(this@PlayerActivity, renderersFactory)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
                     .build()
@@ -1543,7 +1640,7 @@ class PlayerActivity : ComponentActivity() {
 
                 player.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
-                        Toast.makeText(this@PlayerActivity, "خطا در پلیر ۱؛ از دکمه پلیرها گزینه دیگر را امتحان کنید", Toast.LENGTH_SHORT).show()
+                        triggerAutoPlaybackRecovery(streamUrl)
                     }
                 })
 
@@ -1560,6 +1657,8 @@ class PlayerActivity : ComponentActivity() {
                 mainHandler.postDelayed(liveOcrTicker, 400)
             }
         }
+
+        playNativeCallback = { u, h -> startNativePlayback(u, h) }
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1588,7 +1687,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
                 val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts") && !low.contains("ads")
-                if (isVideoStream && streamCaptured.compareAndSet(false, true)) {
+                if (isVideoStream && activePlayerMode != 2 && u !in failedStreamUrls && streamCaptured.compareAndSet(false, true)) {
                     startNativePlayback(u, request.requestHeaders ?: emptyMap())
                 }
                 return super.shouldInterceptRequest(view, request)
