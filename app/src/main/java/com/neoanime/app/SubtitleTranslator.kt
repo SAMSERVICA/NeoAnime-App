@@ -20,28 +20,47 @@ object SubtitleTranslator {
         .writeTimeout(5, TimeUnit.SECONDS)
         .build()
 
+    private val audioHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val batchHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
+        .build()
+
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
 
     val ENGINES = listOf(
-        "auto" to "خودکار (سریع و تمیز — بدون تاخیر)",
-        "audio_ai" to "تشخیص صدای ژاپنی/انگلیسی ← فارسی (جدید)",
-        "gemini" to "Gemini AI (هوش مصنوعی از پنل)",
-        "microsoft" to "Microsoft / Edge (رایگان و روان)",
-        "google" to "Google Translate (رایگان)",
-        "lingva" to "Lingva (اوپن‌سورس رایگان)",
-        "mymemory" to "MyMemory (رایگان)"
+        "auto" to "خودکار (سریع و هوشمند)",
+        "audio_ai" to "تشخیص صدای ژاپنی و انگلیسی ← فارسی",
+        "smart_ai" to "مترجم هوشمند Kuro (محاوره‌ای)",
+        "fast_1" to "مترجم سریع ۱ (روان)",
+        "fast_2" to "مترجم سریع ۲ (عمومی)",
+        "fast_3" to "مترجم پشتیبان ۱",
+        "fast_4" to "مترجم پشتیبان ۲"
     )
 
-    fun engineLabel(key: String): String {
-        return ENGINES.firstOrNull { it.first == key }?.second ?: "خودکار"
+    fun normalizeEngineKey(raw: String?): String {
+        return when ((raw ?: "auto").trim().lowercase()) {
+            "gemini", "smart_ai", "kuro_ai" -> "smart_ai"
+            "microsoft", "fast_1" -> "fast_1"
+            "google", "fast_2" -> "fast_2"
+            "lingva", "fast_3" -> "fast_3"
+            "mymemory", "fast_4" -> "fast_4"
+            "audio_ai" -> "audio_ai"
+            else -> "auto"
+        }
     }
 
-    private val batchHttp = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
-        .build()
+    fun engineLabel(key: String): String {
+        val norm = normalizeEngineKey(key)
+        return ENGINES.firstOrNull { it.first == norm }?.second ?: "خودکار"
+    }
 
     // ارسال کلیپ صوتی استخراج‌شده از پلیر (WAV) برای تشخیص زبان ژاپنی/انگلیسی و ترجمه مستقیم به فارسی
     fun translateAudioWav(wavBytes: ByteArray): Pair<String, String> {
@@ -53,18 +72,19 @@ object SubtitleTranslator {
                 .post(body.toString().toRequestBody(JSON_MEDIA))
                 .header("User-Agent", AnimeScraper.UA)
                 .build()
-            fastHttp.newCall(req).execute().use { resp ->
+            audioHttp.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: "{}"
                 val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
                 if (!resp.isSuccessful) {
-                    return "" to ("err:" + obj.optString("detail", "HTTP ${resp.code}"))
+                    val code = resp.code
+                    val msg = if (code == 404) "سرور نیاز به آپدیت دارد" else "سرویس موقتاً در دسترس نیست ($code)"
+                    return "" to "err:$msg"
                 }
                 val tr = obj.optString("translated", "").trim()
-                val used = obj.optString("engine", "audio_ai").trim()
-                tr to used
+                tr to "audio_ai"
             }
-        } catch (e: Exception) {
-            "" to ("err:" + (e.message ?: "network"))
+        } catch (_: Exception) {
+            "" to "err:خطا در اتصال به سرور تشخیص صدا"
         }
     }
 
@@ -76,7 +96,7 @@ object SubtitleTranslator {
         engine: String = "auto"
     ): Pair<List<SubtitleCue>, String> {
         return try {
-            val effectiveEngine = engine.trim().lowercase().ifBlank { "auto" }
+            val effectiveEngine = normalizeEngineKey(engine)
             val body = JSONObject()
                 .put("anime_title", animeTitle)
                 .put("episode_num", episodeNum)
@@ -99,49 +119,51 @@ object SubtitleTranslator {
                         out.add(SubtitleCue(o.optLong("s", 0L), o.optLong("e", 0L), t))
                     }
                 }
-                out to obj.optString("engine", engine)
+                val used = normalizeEngineKey(obj.optString("engine", effectiveEngine).substringAfter(":"))
+                out to used
             }
         } catch (_: Exception) {
             emptyList<SubtitleCue>() to "error"
         }
     }
 
-    // ترجمه فوری (~200ms) برای جلوگیری از عقب‌ماندگی زیرنویس هنگام کار با جمینای
+    // ترجمه فوری برای جلوگیری از تاخیر هنگام استفاده از مترجم هوشمند
     fun translateFastPreview(sourceText: String): Pair<String, String>? {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return null
-        translateMicrosoft(cleaned)?.let { return polishPersian(it, colloquial = true) to "microsoft" }
-        translateGoogle(cleaned)?.let { return polishPersian(it, colloquial = true) to "google" }
+        translateViaPanelServer(cleaned, "fast_1")?.let { return it }
+        translateMicrosoft(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_1" }
+        translateGoogle(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_2" }
         return null
     }
 
     fun translateLiveLine(sourceText: String, engine: String = "auto"): Pair<String, String> {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
-        val eng = engine.trim().lowercase().ifBlank { "auto" }
+        val eng = normalizeEngineKey(engine)
 
-        // فقط در صورت انتخاب مستقیم Gemini به سرور درخواست بده؛ حالت خودکار مستقیماً از موتورهای سریع (~180ms) استفاده می‌کند
-        if (eng == "gemini") {
-            val srv = translateViaPanelServer(cleaned, eng)
-            if (srv != null && srv.first.isNotBlank()) {
-                return srv
-            }
+        // اولویت با سرور اصلی (بدون محدودیت شبکه و فیلترینگ)
+        val srvEngine = if (eng == "auto") "fast_1" else eng
+        val srv = translateViaPanelServer(cleaned, srvEngine)
+        if (srv != null && srv.first.isNotBlank()) {
+            return srv
         }
 
+        // پشتیبان مستقیم روی گوشی در صورت شلوغی سرور
         val order = when (eng) {
-            "microsoft" -> listOf("microsoft", "google", "lingva", "mymemory")
-            "google" -> listOf("google", "microsoft", "lingva", "mymemory")
-            "lingva" -> listOf("lingva", "google", "microsoft", "mymemory")
-            "mymemory" -> listOf("mymemory", "google", "microsoft", "lingva")
-            else -> listOf("microsoft", "google", "lingva", "mymemory")
+            "fast_1" -> listOf("fast_1", "fast_2", "fast_3", "fast_4")
+            "fast_2" -> listOf("fast_2", "fast_1", "fast_3", "fast_4")
+            "fast_3" -> listOf("fast_3", "fast_2", "fast_1", "fast_4")
+            "fast_4" -> listOf("fast_4", "fast_2", "fast_1", "fast_3")
+            else -> listOf("fast_1", "fast_2", "fast_3", "fast_4")
         }
 
         for (item in order) {
             val res = when (item) {
-                "microsoft" -> translateMicrosoft(cleaned)
-                "google" -> translateGoogle(cleaned)
-                "lingva" -> translateLingva(cleaned)
-                "mymemory" -> translateMyMemory(cleaned)
+                "fast_1" -> translateMicrosoft(cleaned)
+                "fast_2" -> translateGoogle(cleaned)
+                "fast_3" -> translateLingva(cleaned)
+                "fast_4" -> translateMyMemory(cleaned)
                 else -> null
             }
             if (!res.isNullOrBlank()) {
@@ -165,10 +187,11 @@ object SubtitleTranslator {
                 if (!resp.isSuccessful) return null
                 val obj = JSONObject(resp.body?.string() ?: "{}")
                 val tr = obj.optString("translated", "").trim()
-                val used = obj.optString("engine", engine).trim()
+                val rawUsed = obj.optString("engine", engine).trim().substringAfter(":")
+                val normUsed = normalizeEngineKey(rawUsed)
                 if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) {
-                    val isAi = used.contains("gemini", true)
-                    polishPersian(tr, colloquial = !isAi) to used
+                    val isAi = normUsed == "smart_ai"
+                    polishPersian(tr, colloquial = !isAi) to normUsed
                 } else {
                     null
                 }

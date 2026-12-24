@@ -99,7 +99,7 @@ fun KuroStreamApp() {
     var accentHex by remember { mutableStateOf(prefs.getString("accent_hex", "#FF6B1A") ?: "#FF6B1A") }
     var densityMode by remember { mutableStateOf(prefs.getString("density_mode", "cozy") ?: "cozy") }
     var autoFaSub by remember { mutableStateOf(prefs.getBoolean("auto_fa_sub", true)) }
-    var subEngine by remember { mutableStateOf(prefs.getString("sub_engine", "auto") ?: "auto") }
+    var subEngine by remember { mutableStateOf(SubtitleTranslator.normalizeEngineKey(prefs.getString("sub_engine", "auto"))) }
 
     val palette = buildNeoPalette(darkMode, accentHex, densityMode)
 
@@ -146,6 +146,7 @@ fun KuroStreamApp() {
 
         var searchResults by remember { mutableStateOf<List<AnimeItem>>(emptyList()) }
         var currentPage by remember { mutableIntStateOf(1) }
+        var hasMorePages by remember { mutableStateOf(true) }
         var favorites by remember { mutableStateOf(loadLocalFavorites(ctx)) }
         var history by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
         var myListFilterText by remember { mutableStateOf("") }
@@ -301,7 +302,14 @@ fun KuroStreamApp() {
                 loading = true
                 searchEmptyMsg = null
                 advancedSearchMode = false
-                if (!append) searchResults = emptyList()
+                if (!append) {
+                    searchResults = emptyList()
+                    hasMorePages = true
+                }
+                val existingUrls = if (append) searchResults.map { it.url }.toSet() else emptySet()
+                val existingTitles = if (append) {
+                    searchResults.map { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }.filter { it.isNotBlank() }.toSet()
+                } else emptySet()
                 try {
                     val res = AnimeScraper.searchAdvanced(
                         query = qOverride,
@@ -309,10 +317,26 @@ fun KuroStreamApp() {
                         status = statusOverride,
                         type = typeOverride,
                         orderBy = orderOverride,
-                        page = page
+                        page = page,
+                        excludeUrls = existingUrls,
+                        excludeTitleKeys = existingTitles
                     )
-                    currentPage = page
-                    searchResults = if (append) (searchResults + res).distinctBy { it.url } else res
+                    if (append) {
+                        val beforeCount = searchResults.size
+                        val merged = (searchResults + res).distinctBy { it.url }
+                        if (merged.size > beforeCount) {
+                            searchResults = merged
+                            currentPage = page
+                            hasMorePages = true
+                        } else {
+                            hasMorePages = false
+                            Toast.makeText(ctx, "انیمه جدیدتری در این دسته پیدا نشد", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        currentPage = page
+                        searchResults = res.distinctBy { it.url }
+                        hasMorePages = searchResults.isNotEmpty()
+                    }
                     if (searchResults.isEmpty()) searchEmptyMsg = "انیمه‌ای با این مشخصات پیدا نشد."
                 } catch (e: Exception) {
                     if (!append) searchEmptyMsg = "خطا در جستجو: ${e.message}"
@@ -350,7 +374,7 @@ fun KuroStreamApp() {
             val cfg = RemoteConfig.fetchOrFallback()
             liveConfig = cfg
             if (cfg.noticeEnabled && cfg.noticeText.isNotBlank()) showNotice = true
-            if (!prefs.contains("sub_engine")) subEngine = cfg.defaultTranslator
+            if (!prefs.contains("sub_engine")) subEngine = SubtitleTranslator.normalizeEngineKey(cfg.defaultTranslator)
             if (authToken.isNotBlank()) refreshCloudLibrary(authToken)
             loadHome()
         }
@@ -490,6 +514,7 @@ fun KuroStreamApp() {
                                 searchEmptyMsg = searchEmptyMsg,
                                 searchResults = searchResults,
                                 currentPage = currentPage,
+                                hasMorePages = hasMorePages,
                                 palette = palette,
                                 onExecuteSearch = { p, app -> if (!app && searchQuery.isNotBlank()) activeCategoryTitle = "نتایج: $searchQuery"; executeSearch(p, app) },
                                 onClearFilters = {
@@ -1108,6 +1133,7 @@ private fun SearchTabView(
     searchEmptyMsg: String?,
     searchResults: List<AnimeItem>,
     currentPage: Int,
+    hasMorePages: Boolean,
     palette: NeoPalette,
     onExecuteSearch: (Int, Boolean) -> Unit,
     onClearFilters: () -> Unit,
@@ -1219,20 +1245,32 @@ private fun SearchTabView(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
-                        .clickable(enabled = !loading) { onExecuteSearch(currentPage + 1, true) }
-                        .padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        if (loading) "در حال بارگذاری..." else "بارگذاری بیشتر (صفحه ${currentPage + 1})",
-                        color = Color(0xFF111111),
-                        fontWeight = FontWeight.Black,
-                        fontSize = 13.sp
-                    )
+                if (hasMorePages) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .neoSurface(palette.accent, palette.line, palette.shadow, 3.dp, 2.dp)
+                            .clickable(enabled = !loading) { onExecuteSearch(currentPage + 1, true) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (loading) "در حال بارگذاری..." else "بارگذاری بیشتر (صفحه ${currentPage + 1})",
+                            color = Color(0xFF111111),
+                            fontWeight = FontWeight.Black,
+                            fontSize = 13.sp
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .neoSurface(palette.paper, palette.line, palette.shadow, 2.dp, 2.dp)
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("پایان لیست (${searchResults.size} انیمه)", color = palette.muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
                 }
             }
         }
@@ -1483,7 +1521,7 @@ private fun SettingsTabView(
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("دریافت خودکار زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
-                    Text("ترجمه زنده زیرنویس ویدیو با ۵ موتور + جمینای پنل", color = palette.muted, fontSize = 11.5.sp)
+                    Text("ترجمه خودکار و هوشمند زیرنویس و صدای انیمه به فارسی", color = palette.muted, fontSize = 11.5.sp)
                 }
                 NeoSwitch(checked = autoFaSub, onCheckedChange = onAutoFaSubChange, palette = palette)
             }

@@ -111,7 +111,7 @@ class PlayerActivity : ComponentActivity() {
     private var isUserSeeking = false
     private var activePlayerMode = 0
 
-    // سیستم ترجمه زنده از روی ویدیو (OCR + 5 موتور + Gemini پنل)
+    // سیستم ترجمه زنده زیرنویس و تشخیص صدای ویدیو
     @Volatile private var persianSubEnabled = true
     @Volatile private var selectedEngine = "auto"
     @Volatile private var activeEngineStatus = "در حال جستجوی زیرنویس سینک‌شده..."
@@ -164,7 +164,7 @@ class PlayerActivity : ComponentActivity() {
         wrap.animate().translationX(targetX).setDuration(220).start()
         drawerHandleRef?.apply {
             text = if (open) "›" else "‹"
-            alpha = if (open) 1f else 0.55f
+            alpha = if (open) 1f else 0.78f
         }
         mainHandler.removeCallbacks(autoCloseDrawerRunnable)
         if (open) {
@@ -198,20 +198,16 @@ class PlayerActivity : ComponentActivity() {
 
     private fun dispatchAudioClipForTranslation(pcmData: ByteArray, outSampleRate: Int) {
         if (!persianSubEnabled || selectedEngine != "audio_ai") return
-        if (pcmData.size < outSampleRate * 2) return
+        if (pcmData.size < outSampleRate) return
         if (!audioReqBusy.compareAndSet(false, true)) return
 
+        activeEngineStatus = "تشخیص صدا: در حال ترجمه گفتار..."
         val wavBytes = buildWavBytes(pcmData, outSampleRate)
         audioTransJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val (fa, used) = SubtitleTranslator.translateAudioWav(wavBytes)
                 if (fa.isNotBlank() && persianSubEnabled && selectedEngine == "audio_ai") {
-                    val label = when {
-                        used.contains("groq", true) -> "تشخیص صدا فعال (Groq Whisper) ✓"
-                        used.contains("gemini", true) -> "تشخیص صدا فعال (Gemini Audio) ✓"
-                        else -> "تشخیص صدا فعال ✓"
-                    }
-                    activeEngineStatus = label
+                    activeEngineStatus = "تشخیص صدای ژاپنی و انگلیسی فعال ✓"
                     withContext(Dispatchers.Main) {
                         if (!isFinishing && !isDestroyed && persianSubEnabled && selectedEngine == "audio_ai") {
                             showLivePersianSub(fa)
@@ -220,7 +216,10 @@ class PlayerActivity : ComponentActivity() {
                         }
                     }
                 } else if (used.startsWith("err:")) {
-                    activeEngineStatus = "خطای تشخیص صدا: ${used.removePrefix("err:").take(65)}"
+                    val errTxt = used.removePrefix("err:").take(60)
+                    activeEngineStatus = "خطا: $errTxt"
+                } else if (persianSubEnabled && selectedEngine == "audio_ai") {
+                    activeEngineStatus = "تشخیص صدا فعال ✓ (در انتظار دیالوگ)"
                 }
             } finally {
                 audioReqBusy.set(false)
@@ -243,18 +242,21 @@ class PlayerActivity : ComponentActivity() {
 
             override fun handleBuffer(buffer: ByteBuffer) {
                 if (!persianSubEnabled || selectedEngine != "audio_ai") return
-                if (audioEncoding != C.ENCODING_PCM_16BIT) return
+                val is16 = audioEncoding == C.ENCODING_PCM_16BIT
+                val isFloat = audioEncoding == C.ENCODING_PCM_FLOAT
+                if (!is16 && !isFloat) return
+
                 val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
                 val remaining = dup.remaining()
-                if (remaining < 4) return
-
+                val bytesPerSample = if (isFloat) 4 else 2
                 val ch = audioChannels.coerceAtLeast(1)
+                val frameBytes = ch * bytesPerSample
+                val totalFrames = remaining / frameBytes
+                if (totalFrames <= 0) return
+
                 val srcSr = audioSampleRate.coerceAtLeast(8000)
                 val step = (srcSr / 16000).coerceAtLeast(1)
                 val outSr = srcSr / step
-                val frameBytes = ch * 2
-                val totalFrames = remaining / frameBytes
-                if (totalFrames <= 0) return
 
                 var sumSq = 0.0
                 var outCount = 0
@@ -264,11 +266,19 @@ class PlayerActivity : ComponentActivity() {
                 var fIdx = 0
                 while (fIdx < totalFrames) {
                     val baseOffset = dup.position() + fIdx * frameBytes
-                    var acc = 0
-                    for (c in 0 until ch) {
-                        acc += dup.getShort(baseOffset + c * 2).toInt()
+                    val mono: Int = if (isFloat) {
+                        var accF = 0f
+                        for (c in 0 until ch) {
+                            accF += dup.getFloat(baseOffset + c * 4)
+                        }
+                        ((accF / ch) * 32767f).toInt().coerceIn(-32768, 32767)
+                    } else {
+                        var acc = 0
+                        for (c in 0 until ch) {
+                            acc += dup.getShort(baseOffset + c * 2).toInt()
+                        }
+                        (acc / ch).coerceIn(-32768, 32767)
                     }
-                    val mono = (acc / ch).coerceIn(-32768, 32767)
                     sumSq += mono.toDouble() * mono.toDouble()
                     localOut[pos++] = (mono and 0xFF).toByte()
                     localOut[pos++] = ((mono shr 8) and 0xFF).toByte()
@@ -278,7 +288,7 @@ class PlayerActivity : ComponentActivity() {
                 if (outCount == 0) return
 
                 val rms = kotlin.math.sqrt(sumSq / outCount)
-                val isVoice = rms > 380.0
+                val isVoice = rms > 110.0
                 var clipToSend: ByteArray? = null
 
                 synchronized(audioBufLock) {
@@ -292,16 +302,16 @@ class PlayerActivity : ComponentActivity() {
                     }
 
                     val curBytes = audioPcmOut.size()
-                    val minPauseBytes = (outSr * 2 * 1.35).toInt()
-                    val maxClipBytes = (outSr * 2 * 3.8).toInt()
-                    val pauseLimitSamples = (outSr * 0.42).toInt()
+                    val minPauseBytes = (outSr * 2 * 1.15).toInt()
+                    val maxClipBytes = (outSr * 2 * 3.1).toInt()
+                    val pauseLimitSamples = (outSr * 0.35).toInt()
 
                     if (audioHasSpeech && ((curBytes >= minPauseBytes && audioSilenceSamples >= pauseLimitSamples) || curBytes >= maxClipBytes)) {
                         clipToSend = audioPcmOut.toByteArray()
                         audioPcmOut.reset()
                         audioHasSpeech = false
                         audioSilenceSamples = 0
-                    } else if (curBytes > outSr * 2 * 5) {
+                    } else if (curBytes > outSr * 2 * 4.5) {
                         audioPcmOut.reset()
                         audioHasSpeech = false
                         audioSilenceSamples = 0
@@ -455,17 +465,17 @@ class PlayerActivity : ComponentActivity() {
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(1024, 576)
+            activeTv.getBitmap(960, 540)
         } catch (_: Exception) {
             null
         }
-        if (full == null || full.width < 64 || full.height < 64) {
+        if (full == null || full.width < 48 || full.height < 48) {
             ocrBusy.set(false)
             return
         }
 
-        val cropTop = (full.height * 0.65f).toInt().coerceIn(0, full.height - 24)
-        val cropHeight = (full.height - cropTop).coerceAtLeast(24)
+        val cropTop = (full.height * 0.65f).toInt().coerceIn(0, full.height - 20)
+        val cropHeight = (full.height - cropTop).coerceAtLeast(20)
         val cropW = full.width
         val cropped: Bitmap = try {
             Bitmap.createBitmap(full, 0, cropTop, cropW, cropHeight)
@@ -481,7 +491,6 @@ class PlayerActivity : ComponentActivity() {
         }
         recognizer.process(InputImage.fromBitmap(cropped, 0))
             .addOnSuccessListener { result ->
-                // فیلتر کردن واترمارک‌ها و متن‌های خیلی ریزِ گوشه تصویر؛ فقط خطوط زیرنویس واقعی نگه داشته شوند
                 val validLines = result.textBlocks
                     .flatMap { it.lines }
                     .filter { ln ->
@@ -490,7 +499,7 @@ class PlayerActivity : ComponentActivity() {
                         else {
                             val h = box.height()
                             val centerX = (box.left + box.right) / 2f
-                            h >= 12 && centerX > cropW * 0.08f && centerX < cropW * 0.92f
+                            h >= 8 && centerX > cropW * 0.03f && centerX < cropW * 0.97f
                         }
                     }
                     .sortedBy { it.boundingBox?.top ?: 0 }
@@ -501,7 +510,6 @@ class PlayerActivity : ComponentActivity() {
                 val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
 
                 if (letterCount < 3) {
-                    pendingOcrNorm = ""
                     emptyOcrTicks++
                     if (emptyOcrTicks >= 2) {
                         lastOcrNorm = ""
@@ -513,22 +521,14 @@ class PlayerActivity : ComponentActivity() {
                 emptyOcrTicks = 0
                 val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
                 if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) {
-                    pendingOcrNorm = ""
                     return@addOnSuccessListener
                 }
-
-                // تثبیت ۱ فریم (150ms) تا متن نیمه‌کاره هنگام تعویض دیالوگ غلط خوانده نشود
-                if (!isSimilar(norm, pendingOcrNorm)) {
-                    pendingOcrNorm = norm
-                    return@addOnSuccessListener
-                }
-                pendingOcrNorm = ""
 
                 lastOcrNorm = norm
                 activeTransJob?.cancel()
                 previewTransJob?.cancel()
 
-                val engSnapshot = selectedEngine
+                val engSnapshot = SubtitleTranslator.normalizeEngineKey(selectedEngine)
                 val cacheKey = "$engSnapshot:$norm"
                 val cached = liveTransCache[cacheKey]
                 if (cached != null) {
@@ -536,16 +536,13 @@ class PlayerActivity : ComponentActivity() {
                     return@addOnSuccessListener
                 }
 
-                // مخفی کردن فوری زیرنویس قبلی تا هیچ‌وقت روی دیالوگ جدید جا نماند
-                liveSubBoxRef?.visibility = View.GONE
-
                 val targetNorm = norm
                 val answeredByMain = AtomicBoolean(false)
 
-                // اگر روی Gemini است و ظرف 650ms جواب نرسید، پیش‌نمایش محاوره‌ای سریع نشان بده و به محض رسیدن جمینای جایگزین کن
-                if (engSnapshot == "gemini") {
+                // اگر مترجم هوشمند انتخاب شده و بیش از 450ms طول کشید، پیش‌نمایش فوری نشان بده و سپس جایگزین کن
+                if (engSnapshot == "smart_ai") {
                     previewTransJob = lifecycleScope.launch(Dispatchers.IO) {
-                        delay(650)
+                        delay(450)
                         if (answeredByMain.get() || lastOcrNorm != targetNorm) return@launch
                         val fast = SubtitleTranslator.translateFastPreview(joined)
                         if (fast != null && fast.first.isNotBlank() && !answeredByMain.get()) {
@@ -564,12 +561,8 @@ class PlayerActivity : ComponentActivity() {
                         answeredByMain.set(true)
                         if (liveTransCache.size > 600) liveTransCache.clear()
                         liveTransCache[cacheKey] = fa
-                        val cleanEng = usedEng.substringAfter(":")
-                        activeEngineStatus = if (engSnapshot == "gemini" && cleanEng != "gemini") {
-                            "جمینای در دسترس نبود → پشتیبان: ${SubtitleTranslator.engineLabel(cleanEng)}"
-                        } else {
-                            "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
-                        }
+                        val cleanEng = SubtitleTranslator.normalizeEngineKey(usedEng.substringAfter(":"))
+                        activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
                         withContext(Dispatchers.Main) {
                             if (persianSubEnabled && lastOcrNorm == targetNorm) {
                                 showLivePersianSub(fa)
@@ -600,7 +593,7 @@ class PlayerActivity : ComponentActivity() {
         btn.background = GradientDrawable().apply {
             setColor(Color.parseColor(bgHex))
             cornerRadius = dp(18).toFloat()
-            setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+            setStroke(dp(1), Color.parseColor("#CCFF6B1A"))
         }
     }
 
@@ -1182,7 +1175,7 @@ class PlayerActivity : ComponentActivity() {
         val epUrl = intent.getStringExtra("ep_url") ?: return finish()
         val subtitlesEnabled = intent.getBooleanExtra("subtitles_enabled", true) && sp.getBoolean("auto_fa_sub", true)
         persianSubEnabled = subtitlesEnabled
-        selectedEngine = sp.getString("sub_engine", intent.getStringExtra("default_engine") ?: "auto") ?: "auto"
+        selectedEngine = SubtitleTranslator.normalizeEngineKey(sp.getString("sub_engine", intent.getStringExtra("default_engine") ?: "auto"))
         activeEngineStatus = "موتور فعال: ${SubtitleTranslator.engineLabel(selectedEngine)} ✓"
 
         window.decorView.systemUiVisibility = (
@@ -1377,7 +1370,7 @@ class PlayerActivity : ComponentActivity() {
             textSize = 20f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
-            alpha = 0.55f
+            alpha = 0.78f
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#B8141824"))
                 cornerRadii = floatArrayOf(
@@ -1509,7 +1502,7 @@ class PlayerActivity : ComponentActivity() {
                         enableAudioTrackPlaybackParams: Boolean
                     ): AudioSink {
                         return DefaultAudioSink.Builder(context)
-                            .setEnableFloatOutput(enableFloatOutput)
+                            .setEnableFloatOutput(false)
                             .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                             .setAudioProcessorChain(DefaultAudioSink.DefaultAudioProcessorChain(audioTee))
                             .build()
