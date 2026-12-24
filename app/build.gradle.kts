@@ -11,8 +11,8 @@ android {
         applicationId = "com.kurostream.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 36
-        versionName = "7.9"
+        versionCode = 37
+        versionName = "8.0"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }

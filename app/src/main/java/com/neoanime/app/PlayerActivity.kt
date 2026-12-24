@@ -132,6 +132,7 @@ class PlayerActivity : ComponentActivity() {
     private val triedAllAnimeBackup = AtomicBoolean(false)
     private val triedEmbedWebFallback = AtomicBoolean(false)
     private var playNativeCallback: ((String, Map<String, String>) -> Unit)? = null
+    private var exoStallWatchdog: Runnable? = null
 
     private var textRecognizer: TextRecognizer? = null
     private var activeTransJob: Job? = null
@@ -952,6 +953,7 @@ class PlayerActivity : ComponentActivity() {
     private fun switchToBuiltInWebPlayer(embedTarget: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
+            exoStallWatchdog?.let { mainHandler.removeCallbacks(it) }
             activePlayerMode = 2
             exoPlayer?.playWhenReady = false
             releaseMediaPlayer()
@@ -1614,6 +1616,8 @@ class PlayerActivity : ComponentActivity() {
 
                 val dsFactory = DefaultHttpDataSource.Factory()
                     .setUserAgent(AnimeScraper.UA)
+                    .setConnectTimeoutMs(5500)
+                    .setReadTimeoutMs(6500)
                     .setAllowCrossProtocolRedirects(true)
                     .setDefaultRequestProperties(safeHeaders)
 
@@ -1638,8 +1642,25 @@ class PlayerActivity : ComponentActivity() {
                     .also { exoPlayer = it }
                 playerView.player = player
 
+                exoStallWatchdog?.let { mainHandler.removeCallbacks(it) }
+                val watchdog = Runnable {
+                    if (!isFinishing && !isDestroyed && activePlayerMode == 0 && capturedStreamUrl == streamUrl) {
+                        val st = exoPlayer?.playbackState ?: Player.STATE_IDLE
+                        if (st != Player.STATE_READY) {
+                            exoPlayer?.stop()
+                            triggerAutoPlaybackRecovery(streamUrl)
+                        }
+                    }
+                }.also { exoStallWatchdog = it }
+
                 player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY) {
+                            mainHandler.removeCallbacks(watchdog)
+                        }
+                    }
                     override fun onPlayerError(error: PlaybackException) {
+                        mainHandler.removeCallbacks(watchdog)
                         triggerAutoPlaybackRecovery(streamUrl)
                     }
                 })
@@ -1647,6 +1668,7 @@ class PlayerActivity : ComponentActivity() {
                 player.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
                 player.prepare()
                 player.playWhenReady = true
+                mainHandler.postDelayed(watchdog, 7500L)
                 loadingOverlay.visibility = View.GONE
                 liveSubBoxRef?.bringToFront()
                 topBarRef?.bringToFront()

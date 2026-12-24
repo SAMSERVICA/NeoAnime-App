@@ -106,11 +106,11 @@ object AnimeScraper {
         return sb.toString()
     }
 
-    private fun searchAllAnime(query: String, page: Int = 1, limit: Int = 24, sortBy: String = ""): List<AnimeItem> {
+    private fun searchAllAnime(query: String, page: Int = 1, limit: Int = 24, sortBy: String = "", allowAdult: Boolean = false): List<AnimeItem> {
         val gql = "query(\$search: SearchInput \$limit: Int \$page: Int \$translationType: VaildTranslationTypeEnumType \$countryOrigin: VaildCountryOriginEnumType) { shows(search: \$search limit: \$limit page: \$page translationType: \$translationType countryOrigin: \$countryOrigin) { edges { _id name englishName thumbnail availableEpisodes score season } } }"
         val searchObj = org.json.JSONObject()
-            .put("allowAdult", false)
-            .put("allowUnknown", false)
+            .put("allowAdult", allowAdult)
+            .put("allowUnknown", allowAdult)
         if (query.isNotBlank()) searchObj.put("query", query.trim())
         if (sortBy.isNotBlank()) searchObj.put("sortBy", sortBy)
         val vars = org.json.JSONObject()
@@ -266,7 +266,7 @@ object AnimeScraper {
         if (clean.split(" ").size > 4) queries.add(clean.split(" ").take(4).joinToString(" "))
 
         for (q in queries) {
-            val results = try { searchAllAnime(q, page = 1, limit = 8) } catch (_: Exception) { emptyList() }
+            val results = try { searchAllAnime(q, page = 1, limit = 8, allowAdult = true) } catch (_: Exception) { emptyList() }
             if (results.isEmpty()) continue
             var bestId: String? = null
             var bestScore = 0f
