@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -46,8 +47,16 @@ object AnimeScraper {
     const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .callTimeout(18, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val fastHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -74,7 +83,7 @@ object AnimeScraper {
                 .header("User-Agent", UA)
                 .header("Referer", ALLANIME_REF)
                 .build()
-            http.newCall(req).execute().use { resp ->
+            fastHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 org.json.JSONObject(resp.body?.string() ?: "{}")
             }
@@ -244,6 +253,15 @@ object AnimeScraper {
         }
     }
 
+    private fun fetchTextFast(url: String, referer: String? = null): String {
+        val b = Request.Builder().url(url).header("User-Agent", UA).header("Accept-Language", "en-US,en;q=0.9")
+        if (!referer.isNullOrBlank()) b.header("Referer", referer)
+        fastHttp.newCall(b.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+            return resp.body?.string() ?: ""
+        }
+    }
+
     private fun resolveDirectVideoUrl(candidateUrl: String, referer: String): String? {
         return try {
             val req = Request.Builder()
@@ -371,9 +389,14 @@ object AnimeScraper {
     private fun fetchCardsTryPaths(base: String, paths: List<String>): List<AnimeItem> {
         for (p in paths) {
             try {
-                val cards = parseSiteCards(fetchText("$base$p", "$base/"), base)
+                val cards = parseSiteCards(fetchTextFast("$base$p", "$base/"), base)
                 if (cards.isNotEmpty()) return cards
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                // اگر سایت کلاً تایم‌اوت شد یا خطای اتصال داد، بقیه مسیرهای همین سایت را امتحان نکن
+                val msg = (e.message ?: "").lowercase()
+                if (!msg.contains("http 404") && !msg.contains("http 400")) {
+                    return emptyList()
+                }
             }
         }
         return emptyList()
@@ -388,37 +411,48 @@ object AnimeScraper {
             val classics: List<AnimeItem>
         )
 
-        val perSite: List<SiteHome> = coroutineScope {
-            sourcesSnapshot.map { base ->
+        val (perSite, aaClassics) = coroutineScope {
+            val aaJob = async(Dispatchers.IO) {
+                withTimeoutOrNull(6500L) {
+                    try { searchAllAnime("", page = 2, limit = 18, sortBy = "Top") } catch (_: Exception) { emptyList() }
+                } ?: emptyList()
+            }
+
+            val siteJobs = sourcesSnapshot.map { base ->
                 async(Dispatchers.IO) {
-                    val ongoing = fetchCardsTryPaths(
-                        base,
-                        listOf("/anime/?status=ongoing&order=update", "/ongoing-anime", "/recently-updated", "/")
-                    )
-                    val updated = fetchCardsTryPaths(
-                        base,
-                        listOf("/anime/?order=update", "/home", "/")
-                    ).ifEmpty { ongoing }
-                    val popular = fetchCardsTryPaths(
-                        base,
-                        listOf("/anime/?order=popular", "/popular.html", "/most-popular")
-                    ).ifEmpty { ongoing.reversed() }
-                    val classics = fetchCardsTryPaths(
-                        base,
-                        listOf("/anime/?status=completed&order=popular&page=3", "/anime/page/3/?status=completed&order=popular")
-                    )
-                    SiteHome(ongoing, updated, popular, classics)
+                    // سقف کل زمان هر سایت ۷ ثانیه است تا یک سایت کند/بسته هرگز کل اپ را معطل نکند
+                    withTimeoutOrNull(7500L) {
+                        val ongoing = fetchCardsTryPaths(
+                            base,
+                            listOf("/anime/?status=ongoing&order=update", "/")
+                        )
+                        // اگر سایت در همین اولین درخواست جواب نداد، بلافاصله رد شو و ۳ درخواست اضافه نفرست
+                        if (ongoing.isEmpty()) {
+                            return@withTimeoutOrNull SiteHome(emptyList(), emptyList(), emptyList(), emptyList())
+                        }
+                        coroutineScope {
+                            val updJob = async(Dispatchers.IO) {
+                                fetchCardsTryPaths(base, listOf("/anime/?order=update"))
+                            }
+                            val popJob = async(Dispatchers.IO) {
+                                fetchCardsTryPaths(base, listOf("/anime/?order=popular"))
+                            }
+                            val clsJob = async(Dispatchers.IO) {
+                                fetchCardsTryPaths(base, listOf("/anime/?status=completed&order=popular&page=3"))
+                            }
+                            val upd = updJob.await().ifEmpty { ongoing }
+                            val pop = popJob.await().ifEmpty { ongoing.reversed() }
+                            val cls = clsJob.await()
+                            SiteHome(ongoing, upd, pop, cls)
+                        }
+                    } ?: SiteHome(emptyList(), emptyList(), emptyList(), emptyList())
                 }
-            }.awaitAll()
+            }
+
+            siteJobs.awaitAll() to aaJob.await()
         }
 
-        val aaClassics = try {
-            searchAllAnime("", page = 2, limit = 18, sortBy = "Top")
-        } catch (_: Exception) {
-            emptyList()
-        }
-
-        // ادغام همزمان انیمه‌های تمام سایت‌های فعال (gogoanimetv + 9anime + gotaku + هر سایت جدید در پنل)
+        // ادغام همزمان انیمه‌های تمام سایت‌های پاسخ‌گو
         val airingAll = mergeInterleaved(perSite.map { it.ongoing }, limit = 30)
         val seasonalAll = mergeInterleaved(perSite.map { it.updated }, limit = 30)
         val popularAll = mergeInterleaved(perSite.map { it.popular }, limit = 30)
@@ -433,7 +467,7 @@ object AnimeScraper {
                 classics = classicsAll.ifEmpty { fallbackBase.reversed() }.take(24)
             )
         }
-        throw Exception("اتصال به سرور انیمه‌ها برقرار نشد. اینترنت خود را بررسی کنید.")
+        throw Exception("اتصال به سرور انیمه‌ها برقرار نشد. اینترنت یا فیلترشکن خود را بررسی کنید.")
     }
 
     private fun normKey(title: String): String =
@@ -475,16 +509,20 @@ object AnimeScraper {
         if (qTrim.isNotBlank() && genreName.isBlank() && status.isBlank() && type.isBlank()) {
             val lists: List<List<AnimeItem>> = coroutineScope {
                 val aaJob = async(Dispatchers.IO) {
-                    try { searchAllAnime(qTrim, page = page, limit = 24) } catch (_: Exception) { emptyList() }
+                    withTimeoutOrNull(6500L) {
+                        try { searchAllAnime(qTrim, page = page, limit = 24) } catch (_: Exception) { emptyList() }
+                    } ?: emptyList()
                 }
                 val siteJobs = sourcesSnapshot.map { base ->
                     async(Dispatchers.IO) {
-                        val paths = if (page <= 1) {
-                            listOf("/?s=$qEnc", "/search.html?keyword=$qEnc", "/search?keyword=$qEnc")
-                        } else {
-                            listOf("/page/$page/?s=$qEnc", "/search.html?keyword=$qEnc&page=$page", "/search?keyword=$qEnc&page=$page")
-                        }
-                        fetchCardsTryPaths(base, paths)
+                        withTimeoutOrNull(6500L) {
+                            val paths = if (page <= 1) {
+                                listOf("/?s=$qEnc", "/search.html?keyword=$qEnc")
+                            } else {
+                                listOf("/page/$page/?s=$qEnc", "/search.html?keyword=$qEnc&page=$page")
+                            }
+                            fetchCardsTryPaths(base, paths)
+                        } ?: emptyList()
                     }
                 }
                 listOf(aaJob.await()) + siteJobs.awaitAll()
@@ -510,61 +548,49 @@ object AnimeScraper {
         baseParams.add("order=${URLEncoder.encode(effectiveOrder, "UTF-8")}")
         val queryStr = baseParams.joinToString("&")
 
-        // دریافت همزمان از تمام سایت‌های لیست‌شده در پنل + ادغام نتایج جدید
         val perSiteLists: List<List<AnimeItem>> = coroutineScope {
             val aaJob = async(Dispatchers.IO) {
                 if (genreVal.isBlank() && typeVal.isBlank()) {
-                    try {
-                        val aaSort = if (orderBy == "popular" || isOldest) "Top" else "Recent"
-                        val aaPg = if (isOldest) page + 1 else page
-                        searchAllAnime(qTrim, page = aaPg, limit = 18, sortBy = aaSort)
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
+                    withTimeoutOrNull(6500L) {
+                        try {
+                            val aaSort = if (orderBy == "popular" || isOldest) "Top" else "Recent"
+                            val aaPg = if (isOldest) page + 1 else page
+                            searchAllAnime(qTrim, page = aaPg, limit = 18, sortBy = aaSort)
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    } ?: emptyList()
                 } else emptyList()
             }
             val siteJobs = sourcesSnapshot.map { primaryBase ->
                 async(Dispatchers.IO) {
-                    val targetPg = if (isOldest) (10 + page) else page
-                    val candidateUrls = if (targetPg <= 1) {
-                        listOf(
-                            "$primaryBase/anime/?$queryStr",
-                            if (statusVal == "ongoing") "$primaryBase/ongoing-anime" else "$primaryBase/popular.html",
-                            "$primaryBase/"
-                        )
-                    } else {
-                        listOf(
-                            "$primaryBase/anime/page/$targetPg/?$queryStr",
-                            "$primaryBase/anime/?page=$targetPg&$queryStr",
-                            "$primaryBase/popular.html?page=$targetPg"
-                        )
-                    }
-                    var foundList = emptyList<AnimeItem>()
-                    for (url in candidateUrls) {
-                        try {
-                            var cards = parseSiteCards(fetchText(url, "$primaryBase/"), primaryBase)
-                            if (isOldest && cards.isEmpty() && page == 1) {
-                                for (pg in listOf(6, 3, 1)) {
-                                    try {
-                                        val fallbackUrl = if (pg == 1) "$primaryBase/anime/?$queryStr" else "$primaryBase/anime/page/$pg/?$queryStr"
-                                        val c = parseSiteCards(fetchText(fallbackUrl, "$primaryBase/"), primaryBase)
-                                        if (c.isNotEmpty()) {
-                                            cards = c
-                                            break
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                            if (isOldest) cards = cards.reversed()
-                            val fresh = filterFresh(cards)
-                            if (fresh.isNotEmpty()) {
-                                foundList = fresh
-                                break
-                            }
-                        } catch (_: Exception) {
+                    withTimeoutOrNull(7000L) {
+                        val targetPg = if (isOldest) (10 + page) else page
+                        val candidateUrls = if (targetPg <= 1) {
+                            listOf("$primaryBase/anime/?$queryStr")
+                        } else {
+                            listOf(
+                                "$primaryBase/anime/page/$targetPg/?$queryStr",
+                                "$primaryBase/anime/?page=$targetPg&$queryStr"
+                            )
                         }
-                    }
-                    foundList
+                        var foundList = emptyList<AnimeItem>()
+                        for (url in candidateUrls) {
+                            try {
+                                var cards = parseSiteCards(fetchTextFast(url, "$primaryBase/"), primaryBase)
+                                if (isOldest) cards = cards.reversed()
+                                val fresh = filterFresh(cards)
+                                if (fresh.isNotEmpty()) {
+                                    foundList = fresh
+                                    break
+                                }
+                            } catch (e: Exception) {
+                                val msg = (e.message ?: "").lowercase()
+                                if (!msg.contains("http 404") && !msg.contains("http 400")) break
+                            }
+                        }
+                        foundList
+                    } ?: emptyList()
                 }
             }
             siteJobs.awaitAll() + listOf(aaJob.await())
@@ -572,17 +598,6 @@ object AnimeScraper {
 
         val combined = filterFresh(mergeInterleaved(perSiteLists, limit = 40))
         if (combined.isNotEmpty()) return@withContext combined
-
-        if (qTrim.isNotBlank() && sourcesSnapshot.isNotEmpty()) {
-            val primaryBase = sourcesSnapshot.first()
-            try {
-                val path = if (page <= 1) "/?s=$qEnc" else "/page/$page/?s=$qEnc"
-                val cards = parseSiteCards(fetchText("$primaryBase$path", "$primaryBase/"), primaryBase)
-                val fresh = filterFresh(if (isOldest) cards.reversed() else cards)
-                if (fresh.isNotEmpty()) return@withContext fresh
-            } catch (_: Exception) {
-            }
-        }
 
         emptyList()
     }

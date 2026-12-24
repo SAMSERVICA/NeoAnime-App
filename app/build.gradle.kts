@@ -5,14 +5,23 @@ plugins {
 
 android {
     namespace = "com.neoanime.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.kurostream.app"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 32
-        versionName = "7.5"
+        minSdk = 23
+        targetSdk = 35
+        versionCode = 34
+        versionName = "7.7"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {

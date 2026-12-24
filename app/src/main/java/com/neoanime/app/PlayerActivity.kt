@@ -96,6 +96,8 @@ class PlayerActivity : ComponentActivity() {
     private var audioHasSpeech = false
     private var audioSilenceSamples = 0
     private val audioReqBusy = AtomicBoolean(false)
+    @Volatile private var audioBusySinceMs = 0L
+    @Volatile private var pendingAudioClip: Pair<ByteArray, Int>? = null
     private var audioTransJob: Job? = null
     private var liveSubBoxRef: TextView? = null
 
@@ -199,30 +201,47 @@ class PlayerActivity : ComponentActivity() {
     private fun dispatchAudioClipForTranslation(pcmData: ByteArray, outSampleRate: Int) {
         if (!persianSubEnabled || selectedEngine != "audio_ai") return
         if (pcmData.size < outSampleRate) return
-        if (!audioReqBusy.compareAndSet(false, true)) return
 
-        activeEngineStatus = "تشخیص صدا: در حال ترجمه گفتار..."
+        // نگهبان ضد-هنگ: اگر درخواست قبلی بیش از ۱۲ ثانیه طول کشید، قفل را آزاد کن
+        if (audioReqBusy.get() && (System.currentTimeMillis() - audioBusySinceMs) > 12_000L) {
+            audioTransJob?.cancel()
+            audioReqBusy.set(false)
+        }
+
+        // اگر الان در حال ترجمه کلیپ قبلی هستیم، جدیدترین کلیپ را در صف نگه دار تا بلافاصله بعدش ارسال شود
+        if (!audioReqBusy.compareAndSet(false, true)) {
+            pendingAudioClip = pcmData to outSampleRate
+            return
+        }
+
+        audioBusySinceMs = System.currentTimeMillis()
+        activeEngineStatus = "تشخیص صدا: در حال ترجمه..."
         val wavBytes = buildWavBytes(pcmData, outSampleRate)
         audioTransJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val (fa, used) = SubtitleTranslator.translateAudioWav(wavBytes)
                 if (fa.isNotBlank() && persianSubEnabled && selectedEngine == "audio_ai") {
-                    activeEngineStatus = "تشخیص صدای ژاپنی و انگلیسی فعال ✓"
+                    activeEngineStatus = "تشخیص صدای خودکار فعال ✓"
                     withContext(Dispatchers.Main) {
                         if (!isFinishing && !isDestroyed && persianSubEnabled && selectedEngine == "audio_ai") {
                             showLivePersianSub(fa)
                             mainHandler.removeCallbacks(hideAudioSubRunnable)
-                            mainHandler.postDelayed(hideAudioSubRunnable, 4500)
+                            mainHandler.postDelayed(hideAudioSubRunnable, 4200)
                         }
                     }
                 } else if (used.startsWith("err:")) {
                     val errTxt = used.removePrefix("err:").take(60)
                     activeEngineStatus = "خطا: $errTxt"
                 } else if (persianSubEnabled && selectedEngine == "audio_ai") {
-                    activeEngineStatus = "تشخیص صدا فعال ✓ (در انتظار دیالوگ)"
+                    activeEngineStatus = "تشخیص صدا فعال ✓ (در حال گوش دادن...)"
                 }
             } finally {
                 audioReqBusy.set(false)
+                val next = pendingAudioClip
+                pendingAudioClip = null
+                if (next != null && !isFinishing && !isDestroyed && persianSubEnabled && selectedEngine == "audio_ai") {
+                    dispatchAudioClipForTranslation(next.first, next.second)
+                }
             }
         }
     }
@@ -238,6 +257,7 @@ class PlayerActivity : ComponentActivity() {
                     audioHasSpeech = false
                     audioSilenceSamples = 0
                 }
+                pendingAudioClip = null
             }
 
             override fun handleBuffer(buffer: ByteBuffer) {
@@ -288,7 +308,7 @@ class PlayerActivity : ComponentActivity() {
                 if (outCount == 0) return
 
                 val rms = kotlin.math.sqrt(sumSq / outCount)
-                val isVoice = rms > 110.0
+                val isVoice = rms > 140.0
                 var clipToSend: ByteArray? = null
 
                 synchronized(audioBufLock) {
@@ -302,16 +322,23 @@ class PlayerActivity : ComponentActivity() {
                     }
 
                     val curBytes = audioPcmOut.size()
-                    val minPauseBytes = (outSr * 2 * 1.15).toInt()
-                    val maxClipBytes = (outSr * 2 * 3.1).toInt()
-                    val pauseLimitSamples = (outSr * 0.35).toInt()
+                    val minPauseBytes = (outSr * 2 * 1.1).toInt()
+                    val maxClipBytes = (outSr * 2 * 2.6).toInt()
+                    val overlapBytes = (outSr * 2 * 0.25).toInt()
+                    val pauseLimitSamples = (outSr * 0.30).toInt()
 
                     if (audioHasSpeech && ((curBytes >= minPauseBytes && audioSilenceSamples >= pauseLimitSamples) || curBytes >= maxClipBytes)) {
-                        clipToSend = audioPcmOut.toByteArray()
+                        val fullClip = audioPcmOut.toByteArray()
+                        clipToSend = fullClip
                         audioPcmOut.reset()
-                        audioHasSpeech = false
+                        // نگه داشتن ۰٫۲۵ ثانیه همپوشانی در برش پیوسته تا کلمات وسط جمله قطع نشوند
+                        if (curBytes >= maxClipBytes && fullClip.size > overlapBytes) {
+                            audioPcmOut.write(fullClip, fullClip.size - overlapBytes, overlapBytes)
+                        } else {
+                            audioHasSpeech = false
+                        }
                         audioSilenceSamples = 0
-                    } else if (curBytes > outSr * 2 * 4.5) {
+                    } else if (curBytes > outSr * 2 * 4) {
                         audioPcmOut.reset()
                         audioHasSpeech = false
                         audioSilenceSamples = 0
@@ -412,7 +439,7 @@ class PlayerActivity : ComponentActivity() {
                 if (persianSubEnabled && selectedEngine != "audio_ai" && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
-                mainHandler.postDelayed(this, 150)
+                mainHandler.postDelayed(this, 100)
             }
         }
     }
@@ -465,7 +492,7 @@ class PlayerActivity : ComponentActivity() {
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(960, 540)
+            activeTv.getBitmap(768, 432)
         } catch (_: Exception) {
             null
         }
@@ -511,7 +538,7 @@ class PlayerActivity : ComponentActivity() {
 
                 if (letterCount < 3) {
                     emptyOcrTicks++
-                    if (emptyOcrTicks >= 2) {
+                    if (emptyOcrTicks >= 1) {
                         lastOcrNorm = ""
                         liveSubBoxRef?.visibility = View.GONE
                     }
@@ -542,7 +569,7 @@ class PlayerActivity : ComponentActivity() {
                 // اگر مترجم هوشمند انتخاب شده و بیش از 450ms طول کشید، پیش‌نمایش فوری نشان بده و سپس جایگزین کن
                 if (engSnapshot == "smart_ai") {
                     previewTransJob = lifecycleScope.launch(Dispatchers.IO) {
-                        delay(450)
+                        delay(160)
                         if (answeredByMain.get() || lastOcrNorm != targetNorm) return@launch
                         val fast = SubtitleTranslator.translateFastPreview(joined)
                         if (fast != null && fast.first.isNotBlank() && !answeredByMain.get()) {

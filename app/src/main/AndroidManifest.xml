@@ -18,6 +18,7 @@
     <application
         android:label="KuroStream"
         
+        android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"
         android:hardwareAccelerated="true"
         android:supportsRtl="true"

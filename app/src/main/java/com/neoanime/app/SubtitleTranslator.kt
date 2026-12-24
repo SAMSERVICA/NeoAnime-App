@@ -15,15 +15,24 @@ data class SubtitleCue(val startMs: Long, val endMs: Long, val text: String)
 object SubtitleTranslator {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val fastHttp = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    private val directHttp = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3000, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .callTimeout(3500, TimeUnit.MILLISECONDS)
         .build()
 
     private val audioHttp = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(11, TimeUnit.SECONDS)
         .build()
 
     private val batchHttp = OkHttpClient.Builder()
@@ -37,7 +46,7 @@ object SubtitleTranslator {
 
     val ENGINES = listOf(
         "auto" to "خودکار (سریع و هوشمند)",
-        "audio_ai" to "تشخیص صدای ژاپنی و انگلیسی ← فارسی",
+        "audio_ai" to "تشخیص صدای خودکار (ژاپنی، انگلیسی و...) ← فارسی",
         "smart_ai" to "مترجم هوشمند Kuro (محاوره‌ای)",
         "fast_1" to "مترجم سریع ۱ (روان)",
         "fast_2" to "مترجم سریع ۲ (عمومی)",
@@ -127,13 +136,13 @@ object SubtitleTranslator {
         }
     }
 
-    // ترجمه فوری برای جلوگیری از تاخیر هنگام استفاده از مترجم هوشمند
+    // ترجمه فوری مستقیم (~150ms) برای جلوگیری از عقب‌ماندگی زیرنویس
     fun translateFastPreview(sourceText: String): Pair<String, String>? {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return null
-        translateViaPanelServer(cleaned, "fast_1")?.let { return it }
         translateMicrosoft(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_1" }
         translateGoogle(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_2" }
+        translateViaPanelServer(cleaned, "fast_1")?.let { return it }
         return null
     }
 
@@ -142,14 +151,13 @@ object SubtitleTranslator {
         if (cleaned.isBlank()) return "" to "none"
         val eng = normalizeEngineKey(engine)
 
-        // اولویت با سرور اصلی (بدون محدودیت شبکه و فیلترینگ)
-        val srvEngine = if (eng == "auto") "fast_1" else eng
-        val srv = translateViaPanelServer(cleaned, srvEngine)
-        if (srv != null && srv.first.isNotBlank()) {
-            return srv
+        // فقط برای مترجم هوشمند Kuro از سرور استفاده کن تا فارسی کاملاً تهرانی و محاوره‌ای برگردد
+        if (eng == "smart_ai") {
+            val srv = translateViaPanelServer(cleaned, "smart_ai")
+            if (srv != null && srv.first.isNotBlank()) return srv
         }
 
-        // پشتیبان مستقیم روی گوشی در صورت شلوغی سرور
+        // برای سایر موتورها ابتدا مستقیم از گوشی با تایم‌اوت کوتاه (~180ms، بدون تاخیر رفت‌وبرگشت سرور)
         val order = when (eng) {
             "fast_1" -> listOf("fast_1", "fast_2", "fast_3", "fast_4")
             "fast_2" -> listOf("fast_2", "fast_1", "fast_3", "fast_4")
@@ -170,6 +178,11 @@ object SubtitleTranslator {
                 return polishPersian(res, colloquial = true) to item
             }
         }
+
+        // پشتیبان سرور در صورت اختلال مستقیم شبکه
+        val srvFallback = translateViaPanelServer(cleaned, if (eng == "auto") "fast_1" else eng)
+        if (srvFallback != null && srvFallback.first.isNotBlank()) return srvFallback
+
         return "" to "failed"
     }
 
@@ -209,7 +222,7 @@ object SubtitleTranslator {
                 .url("https://edge.microsoft.com/translate/auth")
                 .header("User-Agent", AnimeScraper.UA)
                 .build()
-            fastHttp.newCall(req).execute().use { resp ->
+            directHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val tok = resp.body?.string()?.trim() ?: return null
                 if (tok.isNotBlank()) {
@@ -233,7 +246,7 @@ object SubtitleTranslator {
                 .header("Authorization", "Bearer $tok")
                 .header("User-Agent", AnimeScraper.UA)
                 .build()
-            fastHttp.newCall(req).execute().use { resp ->
+            directHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string() ?: return null
                 val tr = JSONArray(body)
@@ -254,7 +267,7 @@ object SubtitleTranslator {
             val q = URLEncoder.encode(line, "UTF-8")
             val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=$q"
             val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
-            fastHttp.newCall(req).execute().use { resp ->
+            directHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string() ?: return null
                 val sents = JSONArray(body).getJSONArray(0)
@@ -276,7 +289,7 @@ object SubtitleTranslator {
         for (host in hosts) {
             try {
                 val req = Request.Builder().url("$host/api/v1/auto/fa/$q").header("User-Agent", AnimeScraper.UA).build()
-                fastHttp.newCall(req).execute().use { resp ->
+                directHttp.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val tr = JSONObject(resp.body?.string() ?: "{}").optString("translation", "").trim()
                     if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) return tr
@@ -294,7 +307,7 @@ object SubtitleTranslator {
                 .url("https://api.mymemory.translated.net/get?q=$q&langpair=en|fa")
                 .header("User-Agent", AnimeScraper.UA)
                 .build()
-            fastHttp.newCall(req).execute().use { resp ->
+            directHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val obj = JSONObject(resp.body?.string() ?: "{}")
                 if (obj.optInt("responseStatus", 0) != 200) return null
@@ -328,6 +341,12 @@ object SubtitleTranslator {
             s = s.replace(Regex("\\s+آیا\\s+"), " ")
             val phrases = listOf(
                 "با آن، مرد" to "ولش کن بابا", "آسیب ناپذیر" to "آسیب‌ناپذیر",
+                "لطفا ترک میکنی؟" to "بی‌زحمت می‌ری بیرون؟", "لطفاً ترک می‌کنی؟" to "بی‌زحمت می‌ری بیرون؟",
+                "ترک می‌کنی؟" to "می‌ری بیرون؟", "ترک میکنی؟" to "می‌ری بیرون؟",
+                "مرا تنها بگذار" to "تنهام بذار", "من را تنها بگذار" to "تنهام بذار",
+                "چه خبر است" to "چه خبره", "چطور هستی" to "چطوری", "حالت چطور است" to "حالت چطوره",
+                "من متاسفم" to "ببخشید", "من متأسفم" to "ببخشید", "خیلی متاسفم" to "خیلی ببخشید", "خیلی متأسفم" to "خیلی ببخشید",
+                "ممنون هستم" to "ممنونم", "تشکر می‌کنم" to "ممنونم",
                 "مرا " to "منو ", " مرا" to " منو",
                 "به من " to "بهم ", "به تو " to "بهت ", "به او " to "بهش ",
                 "به ما " to "بهمون ", "به شما " to "بهتون ", "به آن‌ها " to "بهشون ", "به آنها " to "بهشون ",
