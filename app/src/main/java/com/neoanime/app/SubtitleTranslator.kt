@@ -19,25 +19,25 @@ object SubtitleTranslator {
     private val fastHttp = OkHttpClient.Builder()
         .connectionPool(sharedPool)
         .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
         .writeTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(7, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val directHttp = OkHttpClient.Builder()
         .connectionPool(sharedPool)
-        .connectTimeout(1800, TimeUnit.MILLISECONDS)
-        .readTimeout(2400, TimeUnit.MILLISECONDS)
-        .writeTimeout(1800, TimeUnit.MILLISECONDS)
-        .callTimeout(3000, TimeUnit.MILLISECONDS)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(4500, TimeUnit.MILLISECONDS)
+        .writeTimeout(3500, TimeUnit.MILLISECONDS)
+        .callTimeout(6000, TimeUnit.MILLISECONDS)
         .build()
 
     private val msHttp = OkHttpClient.Builder()
         .connectionPool(sharedPool)
-        .connectTimeout(900, TimeUnit.MILLISECONDS)
-        .readTimeout(1100, TimeUnit.MILLISECONDS)
-        .writeTimeout(900, TimeUnit.MILLISECONDS)
-        .callTimeout(1400, TimeUnit.MILLISECONDS)
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3000, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .callTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
     private val batchHttp = OkHttpClient.Builder()
@@ -52,13 +52,8 @@ object SubtitleTranslator {
 
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
-    @Volatile private var msFailCount: Int = 0
-    @Volatile private var msBlockedUntilMs: Long = 0L
-    @Volatile private var directFailCount: Int = 0
-    @Volatile private var directBlockedUntilMs: Long = 0L
 
     fun warmup() {
-        // گرم کردن اتصال TLS به موتور سریع برای پاسخ زیر 150ms در اولین دیالوگ
         try {
             translateGoogleGtx("hello")
         } catch (_: Exception) {
@@ -83,7 +78,7 @@ object SubtitleTranslator {
         return ENGINES.firstOrNull { it.first == norm }?.second ?: "مترجم سریع ۱ (روان و محاوره‌ای)"
     }
 
-    // دریافت و ترجمه دسته‌ای زیرنویس اصلی قسمت (VTT/SRT/ASS) با سینک دقیق 0ms
+    // دریافت و ترجمه دسته‌ای زیرنویس مستقیم استریم (VTT/SRT/ASS) با سینک دقیق 0ms
     fun fetchSyncedPersianCues(
         animeTitle: String,
         episodeNum: String,
@@ -127,13 +122,13 @@ object SubtitleTranslator {
         }
     }
 
-    // بررسی اصطلاحات کوتاه و پرتکرار انیمه‌ای برای ترجمه فوری (0ms) و کاملاً طبیعی
+    // اصطلاحات کوتاه و پرتکرار انیمه‌ای برای ترجمه فوری (0ms) و کاملاً طبیعی
     private fun quickIdiomMatch(cleaned: String): String? {
         val k = cleaned.lowercase().replace(Regex("[^a-z0-9\\s']"), "").replace(Regex("\\s+"), " ").trim()
         return when (k) {
             "what", "huh", "eh" -> "چی؟"
             "what the hell", "what the heck", "the hell" -> "این دیگه چه وضعیه؟"
-            "no way", "impossible", "no way!" -> "امکان نداره!"
+            "no way", "impossible" -> "امکان نداره!"
             "are you serious", "you serious", "for real", "really" -> "جدی می‌گی؟"
             "you're kidding", "you are kidding", "you're kidding me", "are you kidding me" -> "شوخیت گرفته؟"
             "shut up", "be quiet", "quiet" -> "ساکت شو!"
@@ -173,62 +168,28 @@ object SubtitleTranslator {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
         val eng = normalizeEngineKey(engine)
+        val deepColloquial = (eng == "fast_1")
 
-        // اگر عبارت کوتاه و پرتکرار انیمه‌ای بود، در 0ms و کاملاً طبیعی ترجمه کن
+        // اصطلاحات کوتاه انیمه‌ای در 0ms
         quickIdiomMatch(cleaned)?.let { return it to eng }
 
-        val now = System.currentTimeMillis()
-
-        // اگر مسیر مستقیم روی این شبکه مسدود/کند است، مستقیم از سرور ترجمه کن
-        if (now < directBlockedUntilMs) {
-            val srvFast = translateViaPanelServer(cleaned, eng, deepColloquial = (eng == "fast_1"))
-            if (srvFast != null && srvFast.first.isNotBlank()) return srvFast
+        // 1. موتور اصلی سریع و پایدار (Google GTX مستقیم با ConnectionPool)
+        val gtx = translateGoogleGtx(cleaned)
+        if (!gtx.isNullOrBlank()) {
+            return polishPersian(gtx, deepColloquial = deepColloquial) to eng
         }
 
-        if (eng == "fast_1") {
-            // مترجم سریع ۱: موتور فوق‌سریع (زیر ۲۰۰ میلی‌ثانیه بدون مکث) + فارسی‌ساز عمیق محاوره‌ای
-            val res = translateGoogleGtx(cleaned) ?: translateGoogleClients5(cleaned)
-            if (!res.isNullOrBlank()) {
-                directFailCount = 0
-                return polishPersian(res, deepColloquial = true) to "fast_1"
-            }
-            if (now >= msBlockedUntilMs) {
-                val msRes = translateMicrosoft(cleaned)
-                if (!msRes.isNullOrBlank()) {
-                    msFailCount = 0
-                    directFailCount = 0
-                    return polishPersian(msRes, deepColloquial = true) to "fast_1"
-                }
-                msFailCount++
-                if (msFailCount >= 2) msBlockedUntilMs = now + 120_000L
-            }
-        } else {
-            // مترجم سریع ۲: موتور جایگزین سریع + فارسی روان و طبیعی (بدون لحن دستوری و خشک)
-            val res = translateGoogleClients5(cleaned) ?: translateGoogleGtx(cleaned)
-            if (!res.isNullOrBlank()) {
-                directFailCount = 0
-                return polishPersian(res, deepColloquial = false) to "fast_2"
-            }
-            if (now >= msBlockedUntilMs) {
-                val msRes = translateMicrosoft(cleaned)
-                if (!msRes.isNullOrBlank()) {
-                    msFailCount = 0
-                    directFailCount = 0
-                    return polishPersian(msRes, deepColloquial = false) to "fast_2"
-                }
-                msFailCount++
-                if (msFailCount >= 2) msBlockedUntilMs = now + 120_000L
-            }
+        // 2. پشتیبان اول: سرور پنل (اگر گوگل مستقیم روی شبکه کاربر اختلال داشت)
+        val srv = translateViaPanelServer(cleaned, eng, deepColloquial = deepColloquial)
+        if (srv != null && srv.first.isNotBlank()) {
+            return srv.first to eng
         }
 
-        directFailCount++
-        if (directFailCount >= 2) {
-            directBlockedUntilMs = now + 90_000L
+        // 3. پشتیبان دوم: Microsoft Edge Translator
+        val ms = translateMicrosoft(cleaned)
+        if (!ms.isNullOrBlank()) {
+            return polishPersian(ms, deepColloquial = deepColloquial) to eng
         }
-
-        // پشتیبان سرور در صورت اختلال مستقیم شبکه
-        val srvFallback = translateViaPanelServer(cleaned, eng, deepColloquial = (eng == "fast_1"))
-        if (srvFallback != null && srvFallback.first.isNotBlank()) return srvFallback
 
         return "" to "failed"
     }
@@ -247,10 +208,8 @@ object SubtitleTranslator {
                 if (!resp.isSuccessful) return null
                 val obj = JSONObject(resp.body?.string() ?: "{}")
                 val tr = obj.optString("translated", "").trim()
-                val rawUsed = obj.optString("engine", engine).trim().substringAfter(":")
-                val normUsed = normalizeEngineKey(rawUsed)
                 if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) {
-                    polishPersian(tr, deepColloquial = deepColloquial) to normUsed
+                    polishPersian(tr, deepColloquial = deepColloquial) to normalizeEngineKey(engine)
                 } else {
                     null
                 }
@@ -340,43 +299,6 @@ object SubtitleTranslator {
         }
     }
 
-    private fun translateGoogleClients5(line: String): String? {
-        return try {
-            val q = URLEncoder.encode(line, "UTF-8")
-            val url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=fa&q=$q"
-            val req = Request.Builder().url(url).header("User-Agent", AnimeScraper.UA).build()
-            directHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string()?.trim() ?: return null
-                val out = when {
-                    body.startsWith("[") -> {
-                        val arr = JSONArray(body)
-                        val first = arr.opt(0)
-                        when (first) {
-                            is JSONArray -> first.optString(0, "")
-                            is String -> first
-                            else -> ""
-                        }
-                    }
-                    body.startsWith("{") -> {
-                        val sents = JSONObject(body).optJSONArray("sentences")
-                        val sb = StringBuilder()
-                        if (sents != null) {
-                            for (i in 0 until sents.length()) {
-                                sb.append(sents.optJSONObject(i)?.optString("trans", "") ?: "")
-                            }
-                        }
-                        sb.toString()
-                    }
-                    else -> ""
-                }.trim()
-                if (out.isNotBlank() && out.any { it in '\u0600'..'\u06FF' }) out else null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun polishPersian(input: String, deepColloquial: Boolean): String {
         var s = input
             .replace("\u064A", "\u06CC")
@@ -408,11 +330,11 @@ object SubtitleTranslator {
             "ممنون هستم" to "ممنونم", "تشکر می‌کنم" to "ممنونم", "خداحافظی می‌کنم" to "خداحافظ",
             "چه خبر است" to "چه خبره", "چطور هستی" to "چطوری", "حالت چطور است" to "حالت چطوره",
             "خوب هستی؟" to "خوبی؟", "خوب هستم" to "خوبم", "آماده هستی؟" to "آماده‌ای؟", "آماده هستم" to "آماده‌ام",
-            "کجا هستی" to "کجایی", "کجا هستید" to "کجایید", "کی هستی" to "کی هستی",
+            "کجا هستی" to "کجایی", "کجا هستید" to "کجایید",
             "درست است" to "درسته", "ممکن است" to "ممکنه", "لازم است" to "لازمه",
             "کافی است" to "کافیه", "مشخص است" to "مشخصه", "واضح است" to "واضحه",
-            "عجله کن" to "زود باش", "مراقب باش" to "حواست باشه", "نگران نباش" to "نگران نباش",
-            "مشکلی نیست" to "اشکالی نداره", "مهم نیست" to "مهم نیست",
+            "عجله کن" to "زود باش", "مراقب باش" to "حواست باشه",
+            "مشکلی نیست" to "اشکالی نداره",
             "می‌باشد" to "هست", "نمی‌باشد" to "نیست",
             "در حال حاضر" to "الان", "هم‌اکنون" to "الان", "اکنون" to "الان",
             "تا به حال" to "تاحالا", "زیرا که" to "چون", "چرا که" to "چون", "زیرا " to "چون ",
@@ -431,7 +353,7 @@ object SubtitleTranslator {
             s = s.replace(from, to)
         }
 
-        // محاوره‌سازی کامل و روان برای مترجم ۱ (تبدیل فعل‌ها و ضمایر رسمی به گفتاری طبیعی)
+        // محاوره‌سازی کامل و روان برای مترجم ۱
         if (deepColloquial) {
             val colloquialPhrases = listOf(
                 "مرا " to "منو ", " مرا" to " منو",
@@ -467,7 +389,7 @@ object SubtitleTranslator {
                 "می‌روم" to "می‌رم", "می‌روی" to "می‌ری", "می‌رود" to "می‌ره", "می‌روند" to "می‌رن",
                 "می‌آیم" to "میام", "می‌آیی" to "میای", "می‌آید" to "میاد", "می‌آیند" to "میان",
                 "می‌گذارم" to "می‌ذارم", "می‌گذارد" to "می‌ذاره", "بگذار" to "بذار", "بگذارید" to "بذارید",
-                "می‌برم" to "می‌برم", "می‌برد" to "می‌بره", "می‌آورد" to "میاره",
+                "می‌برد" to "می‌بره", "می‌آورد" to "میاره",
                 "دارد" to "داره", "ندارد" to "نداره", "دارند" to "دارن", "ندارند" to "ندارن",
                 "صدق کند" to "صدق کنه", "صدق می‌کند" to "صدق می‌کنه",
                 "ادعا می‌کنند که" to "ادعا می‌کنن که", "تلاش می‌کنند" to "سعی می‌کنن",
@@ -476,11 +398,10 @@ object SubtitleTranslator {
             for ((from, to) in colloquialPhrases) {
                 s = s.replace(from, to)
             }
-            // تبدیل پایان‌های رسمی «... است» به محاوره‌ای طبیعی
             s = Regex("([\\u0600-\\u06FF])\\s+است([؟!.،]*)$").replace(s) { m ->
                 val ch = m.groupValues[1]
                 val punc = m.groupValues[2]
-                if (ch == "ه" || ch == "ا" || ch == "و") "${ch}‌ست$punc" else "${ch}ه$punc"
+                if (ch == "ه" || ch == "ا" || ch == "و") "${ch}\u200Cست$punc" else "${ch}ه$punc"
             }
         }
         return s.replace(Regex("[ \\t]+"), " ").trim()

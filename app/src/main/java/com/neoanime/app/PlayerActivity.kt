@@ -93,6 +93,7 @@ class PlayerActivity : ComponentActivity() {
 
     private val streamCaptured = AtomicBoolean(false)
     private val ocrBusy = AtomicBoolean(false)
+    @Volatile private var ocrBusySinceMs = 0L
     @Volatile private var mpPrepared = false
     private var isUserSeeking = false
     private var activePlayerMode = 0
@@ -205,10 +206,18 @@ class PlayerActivity : ComponentActivity() {
 
     private fun startSyncedSubtitleLoad(subUrlOverride: String? = null, forceReload: Boolean = false) {
         val eng = SubtitleTranslator.normalizeEngineKey(selectedEngine)
+        val targetSubUrl = subUrlOverride ?: interceptedSubUrl ?: AnimeScraper.lastResolvedSubUrl
+        // فقط وقتی خود استریم فایل زیرنویس مستقیم (.vtt/.srt) دارد از زیرنویس سینک‌شده استفاده کن تا OCR ویدیوهای هاردساب هرگز از کار نیفتد
+        if (targetSubUrl.isNullOrBlank()) {
+            syncedCues = emptyList()
+            if (lastOcrNorm.isBlank()) {
+                activeEngineStatus = "مترجم زنده آماده (${SubtitleTranslator.engineLabel(eng)}) ✓"
+            }
+            return
+        }
         if (!forceReload && !syncedFetchStarted.compareAndSet(false, true)) return
         val animeTitle = intent.getStringExtra("anime_title") ?: intent.getStringExtra("title") ?: ""
         val epNum = intent.getStringExtra("episode_num") ?: "1"
-        val targetSubUrl = subUrlOverride ?: interceptedSubUrl ?: AnimeScraper.lastResolvedSubUrl
         syncedFetchJob?.cancel()
         val curStream = capturedStreamUrl
         val curRef = capturedReferer
@@ -306,7 +315,11 @@ class PlayerActivity : ComponentActivity() {
         if (!useWebCapture && (activeTv == null || !activeTv.isAvailable)) {
             return
         }
+        if (ocrBusy.get() && (System.currentTimeMillis() - ocrBusySinceMs) > 5000L) {
+            ocrBusy.set(false)
+        }
         if (!ocrBusy.compareAndSet(false, true)) return
+        ocrBusySinceMs = System.currentTimeMillis()
 
         val full: Bitmap? = try {
             if (useWebCapture && wv != null) {
