@@ -37,21 +37,22 @@ object SubtitleTranslator {
 
     private val batchHttp = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(28, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
 
     val ENGINES = listOf(
-        "auto" to "خودکار (سریع و هوشمند)",
-        "audio_ai" to "تشخیص صدای خودکار (ژاپنی، انگلیسی و...) ← فارسی",
-        "smart_ai" to "مترجم هوشمند Kuro (محاوره‌ای)",
-        "fast_1" to "مترجم سریع ۱ (روان)",
-        "fast_2" to "مترجم سریع ۲ (عمومی)",
+        "auto" to "خودکار (زیرنویس فارسی آماده + سینک دقیق)",
+        "fast_1" to "مترجم سریع ۱ (روان و محاوره‌ای)",
+        "fast_2" to "مترجم سریع ۲ (عمومی و دقیق)",
+        "smart_ai" to "مترجم هوشمند Kuro (تهرانی)",
         "fast_3" to "مترجم پشتیبان ۱",
-        "fast_4" to "مترجم پشتیبان ۲"
+        "fast_4" to "مترجم پشتیبان ۲",
+        "audio_ai" to "تشخیص صدای ویدیو (آزمایشی)"
     )
 
     fun normalizeEngineKey(raw: String?): String {
@@ -67,6 +68,7 @@ object SubtitleTranslator {
     }
 
     fun engineLabel(key: String): String {
+        if (key.trim().lowercase() == "native_fa") return "زیرنویس فارسی آماده (انسانی)"
         val norm = normalizeEngineKey(key)
         return ENGINES.firstOrNull { it.first == norm }?.second ?: "خودکار"
     }
@@ -102,7 +104,9 @@ object SubtitleTranslator {
         animeTitle: String,
         episodeNum: String,
         subUrl: String?,
-        engine: String = "auto"
+        engine: String = "auto",
+        streamUrl: String? = null,
+        referer: String? = null
     ): Pair<List<SubtitleCue>, String> {
         return try {
             val effectiveEngine = normalizeEngineKey(engine)
@@ -110,6 +114,8 @@ object SubtitleTranslator {
                 .put("anime_title", animeTitle)
                 .put("episode_num", episodeNum)
                 .put("sub_url", subUrl ?: "")
+                .put("stream_url", streamUrl ?: "")
+                .put("referer", referer ?: "")
                 .put("engine", effectiveEngine)
             val req = Request.Builder()
                 .url("${RemoteConfig.panelBaseUrl()}/api/subtitles/fetch-and-translate")
@@ -128,7 +134,8 @@ object SubtitleTranslator {
                         out.add(SubtitleCue(o.optLong("s", 0L), o.optLong("e", 0L), t))
                     }
                 }
-                val used = normalizeEngineKey(obj.optString("engine", effectiveEngine).substringAfter(":"))
+                val rawEng = obj.optString("engine", effectiveEngine).substringAfter(":")
+                val used = if (rawEng.equals("native_fa", true)) "native_fa" else normalizeEngineKey(rawEng)
                 out to used
             }
         } catch (_: Exception) {

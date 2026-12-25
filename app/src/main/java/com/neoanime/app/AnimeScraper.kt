@@ -557,7 +557,6 @@ object AnimeScraper {
                 val tk = normKey(c.title)
                 if (c.url in excludeUrls || (tk.isNotBlank() && tk in excludeTitleKeys)) continue
                 if (tk.isNotBlank() && !seenLocal.add(tk)) continue
-                if (qTrim.isNotBlank() && !c.title.contains(qTrim, ignoreCase = true)) continue
                 out.add(c)
             }
             return out
@@ -573,16 +572,16 @@ object AnimeScraper {
             val lists: List<List<AnimeItem>> = coroutineScope {
                 val aaJob = async(Dispatchers.IO) {
                     withTimeoutOrNull(6500L) {
-                        try { searchAllAnime(qTrim, page = page, limit = 24) } catch (_: Exception) { emptyList() }
+                        try { searchAllAnime(qTrim, page = page, limit = 24, allowAdult = true) } catch (_: Exception) { emptyList() }
                     } ?: emptyList()
                 }
                 val siteJobs = sourcesSnapshot.map { base ->
                     async(Dispatchers.IO) {
                         withTimeoutOrNull(6500L) {
                             val paths = if (page <= 1) {
-                                listOf("/?s=$qEnc", "/search.html?keyword=$qEnc")
+                                listOf("/?s=$qEnc", "/search?keyword=$qEnc", "/search.html?keyword=$qEnc", "/filter?keyword=$qEnc")
                             } else {
-                                listOf("/page/$page/?s=$qEnc", "/search.html?keyword=$qEnc&page=$page")
+                                listOf("/page/$page/?s=$qEnc", "/search?keyword=$qEnc&page=$page", "/search.html?keyword=$qEnc&page=$page")
                             }
                             fetchCardsTryPaths(base, paths)
                         } ?: emptyList()

@@ -45,6 +45,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -423,11 +424,17 @@ class PlayerActivity : ComponentActivity() {
         val epNum = intent.getStringExtra("episode_num") ?: "1"
         val targetSubUrl = subUrlOverride ?: interceptedSubUrl ?: AnimeScraper.lastResolvedSubUrl
         syncedFetchJob?.cancel()
+        val curStream = capturedStreamUrl
+        val curRef = capturedReferer
         syncedFetchJob = lifecycleScope.launch(Dispatchers.IO) {
-            val (cues, used) = SubtitleTranslator.fetchSyncedPersianCues(animeTitle, epNum, targetSubUrl, eng)
+            val (cues, used) = SubtitleTranslator.fetchSyncedPersianCues(animeTitle, epNum, targetSubUrl, eng, curStream, curRef)
             if (cues.isNotEmpty()) {
                 syncedCues = cues
-                activeEngineStatus = "زیرنویس سینک دقیق (${cues.size} خط · ${SubtitleTranslator.engineLabel(used.substringAfter(":"))}) ✓"
+                activeEngineStatus = if (used == "native_fa") {
+                    "زیرنویس فارسی آماده (${cues.size} خط · سینک 0ms) ✓"
+                } else {
+                    "زیرنویس سینک دقیق (${cues.size} خط · ${SubtitleTranslator.engineLabel(used.substringAfter(":"))}) ✓"
+                }
                 withContext(Dispatchers.Main) {
                     mainHandler.removeCallbacks(syncedSubTicker)
                     mainHandler.post(syncedSubTicker)
@@ -1331,6 +1338,7 @@ class PlayerActivity : ComponentActivity() {
         val playerView = (layoutInflater.inflate(R.layout.player_view_texture, root, false) as PlayerView).apply {
             useController = true
             setShowSubtitleButton(false)
+            subtitleView?.visibility = View.GONE
             visibility = View.GONE
         }.also { playerViewRef = it }
         root.addView(playerView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -1657,6 +1665,42 @@ class PlayerActivity : ComponentActivity() {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
                             mainHandler.removeCallbacks(watchdog)
+                        }
+                    }
+                    override fun onCues(cueGroup: CueGroup) {
+                        // اگر ویدیو خودش زیرنویس داخلی (سافت‌ساب) دارد و زیرنویس سینک‌شده هنوز نیامده، بدون OCR و در 0ms ترجمه کن!
+                        if (!persianSubEnabled || selectedEngine == "audio_ai" || syncedCues.isNotEmpty()) return
+                        val rawLine = cueGroup.cues
+                            .mapNotNull { it.text?.toString()?.trim() }
+                            .filter { it.isNotEmpty() }
+                            .joinToString(" ")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (rawLine.isBlank()) {
+                            liveSubBoxRef?.visibility = View.GONE
+                            return
+                        }
+                        if (rawLine.any { it in '\u0600'..'\u06FF' }) {
+                            showLivePersianSub(rawLine)
+                            return
+                        }
+                        val norm = rawLine.lowercase()
+                        val engSnap = SubtitleTranslator.normalizeEngineKey(selectedEngine)
+                        val key = "$engSnap:$norm"
+                        val cached = liveTransCache[key]
+                        if (cached != null) {
+                            showLivePersianSub(cached)
+                            return
+                        }
+                        activeTransJob?.cancel()
+                        activeTransJob = lifecycleScope.launch(Dispatchers.IO) {
+                            val (fa, _) = SubtitleTranslator.translateLiveLine(rawLine, engSnap)
+                            if (fa.isNotBlank()) {
+                                liveTransCache[key] = fa
+                                withContext(Dispatchers.Main) {
+                                    if (persianSubEnabled && syncedCues.isEmpty()) showLivePersianSub(fa)
+                                }
+                            }
                         }
                     }
                     override fun onPlayerError(error: PlaybackException) {
