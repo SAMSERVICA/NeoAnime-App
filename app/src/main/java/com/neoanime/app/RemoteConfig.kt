@@ -25,7 +25,7 @@ data class LiveConfig(
 )
 
 object RemoteConfig {
-    const val CURRENT_VERSION_CODE = 38
+    const val CURRENT_VERSION_CODE = 39
 
     private const val ENC_BASE_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNA=="
     private const val ENC_SYNC_URL = "aHR0cDovLzc4LjE1NC4xMDMuODoxMjcyNC9hcGkvc3luYw=="
@@ -60,7 +60,7 @@ object RemoteConfig {
         return LiveConfig(
             sources = defaultSources,
             subtitlesEnabled = true,
-            defaultTranslator = "auto",
+            defaultTranslator = "fast_1",
             vipEnabled = false,
             maintenanceMode = false,
             maintenanceMessage = "",
@@ -108,7 +108,7 @@ object RemoteConfig {
             LiveConfig(
                 sources = merged,
                 subtitlesEnabled = obj.optBoolean("subtitles_enabled", true),
-                defaultTranslator = obj.optString("default_translator", "auto").ifBlank { "auto" },
+                defaultTranslator = obj.optString("default_translator", "fast_1").ifBlank { "fast_1" },
                 vipEnabled = obj.optBoolean("vip_enabled", false),
                 maintenanceMode = obj.optBoolean("maintenance_mode", false),
                 maintenanceMessage = obj.optString("maintenance_message", "اپلیکیشن در حال به‌روزرسانی است."),

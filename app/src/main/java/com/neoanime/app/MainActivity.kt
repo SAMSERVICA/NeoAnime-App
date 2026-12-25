@@ -33,8 +33,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -101,7 +103,7 @@ fun KuroStreamApp() {
     var accentHex by remember { mutableStateOf(prefs.getString("accent_hex", "#FF6B1A") ?: "#FF6B1A") }
     var densityMode by remember { mutableStateOf(prefs.getString("density_mode", "cozy") ?: "cozy") }
     var autoFaSub by remember { mutableStateOf(prefs.getBoolean("auto_fa_sub", true)) }
-    var subEngine by remember { mutableStateOf(SubtitleTranslator.normalizeEngineKey(prefs.getString("sub_engine", "auto"))) }
+    var subEngine by remember { mutableStateOf(SubtitleTranslator.normalizeEngineKey(prefs.getString("sub_engine", "fast_1"))) }
 
     val palette = buildNeoPalette(darkMode, accentHex, densityMode)
 
@@ -229,7 +231,14 @@ fun KuroStreamApp() {
             scope.launch {
                 loading = true
                 try {
-                    selectedDetail = AnimeScraper.getAnimeDetailWithEpisodes(item)
+                    val detail = withTimeoutOrNull(15_000L) {
+                        AnimeScraper.getAnimeDetailWithEpisodes(item)
+                    }
+                    if (detail != null) {
+                        selectedDetail = detail
+                    } else {
+                        Toast.makeText(ctx, "پاسخ سرور زمان‌بر شد؛ لطفاً دوباره بزنید", Toast.LENGTH_SHORT).show()
+                    }
                 } catch (e: Exception) {
                     Toast.makeText(ctx, "خطا در باز کردن انیمه: ${e.message}", Toast.LENGTH_SHORT).show()
                 } finally {
@@ -382,7 +391,7 @@ fun KuroStreamApp() {
             loadHome()
         }
 
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
             NeoDotBackground(palette = palette)
 
             if (liveConfig.maintenanceMode) {
@@ -1252,7 +1261,7 @@ private fun SearchTabView(
 
                 LazyVerticalGrid(
                     state = gridState,
-                    columns = GridCells.Fixed(2),
+                    columns = GridCells.Fixed(when { LocalConfiguration.current.screenWidthDp >= 840 -> 4; LocalConfiguration.current.screenWidthDp >= 600 -> 3; else -> 2 }),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
@@ -1359,7 +1368,7 @@ private fun MyListTabView(
                     Text("لیست علاقه‌مندی‌ها خالی است.", color = palette.muted, fontWeight = FontWeight.Bold)
                 }
             } else {
-                LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyVerticalGrid(columns = GridCells.Fixed(when { LocalConfiguration.current.screenWidthDp >= 840 -> 4; LocalConfiguration.current.screenWidthDp >= 600 -> 3; else -> 2 }), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(filtered) { anime -> NeoAnimeCard(anime, palette, Modifier.fillMaxWidth()) { onOpenAnime(anime) } }
                 }
             }
@@ -1558,7 +1567,7 @@ private fun SettingsTabView(
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("دریافت خودکار زیرنویس فارسی", color = palette.ink, fontWeight = FontWeight.Black, fontSize = 14.sp)
-                    Text("ترجمه خودکار و هوشمند زیرنویس و صدای انیمه به فارسی", color = palette.muted, fontSize = 11.5.sp)
+                    Text("ترجمه سریع و روان زیرنویس انیمه‌ها به فارسی", color = palette.muted, fontSize = 11.5.sp)
                 }
                 NeoSwitch(checked = autoFaSub, onCheckedChange = onAutoFaSubChange, palette = palette)
             }

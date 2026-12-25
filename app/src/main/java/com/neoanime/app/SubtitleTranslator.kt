@@ -1,6 +1,5 @@
 package com.neoanime.app
 
-import android.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,80 +22,37 @@ object SubtitleTranslator {
 
     private val directHttp = OkHttpClient.Builder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(3000, TimeUnit.MILLISECONDS)
+        .readTimeout(3200, TimeUnit.MILLISECONDS)
         .writeTimeout(2500, TimeUnit.MILLISECONDS)
-        .callTimeout(3500, TimeUnit.MILLISECONDS)
-        .build()
-
-    private val audioHttp = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(11, TimeUnit.SECONDS)
+        .callTimeout(3800, TimeUnit.MILLISECONDS)
         .build()
 
     private val batchHttp = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(22, TimeUnit.SECONDS)
         .writeTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(28, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
 
     val ENGINES = listOf(
-        "auto" to "خودکار (زیرنویس فارسی آماده + سینک دقیق)",
         "fast_1" to "مترجم سریع ۱ (روان و محاوره‌ای)",
-        "fast_2" to "مترجم سریع ۲ (عمومی و دقیق)",
-        "smart_ai" to "مترجم هوشمند Kuro (تهرانی)",
-        "fast_3" to "مترجم پشتیبان ۱",
-        "fast_4" to "مترجم پشتیبان ۲",
-        "audio_ai" to "تشخیص صدای ویدیو (آزمایشی)"
+        "fast_2" to "مترجم سریع ۲ (عمومی و دقیق)"
     )
 
     fun normalizeEngineKey(raw: String?): String {
-        return when ((raw ?: "auto").trim().lowercase()) {
-            "gemini", "smart_ai", "kuro_ai" -> "smart_ai"
-            "microsoft", "fast_1" -> "fast_1"
+        return when ((raw ?: "fast_1").trim().lowercase()) {
             "google", "fast_2" -> "fast_2"
-            "lingva", "fast_3" -> "fast_3"
-            "mymemory", "fast_4" -> "fast_4"
-            "audio_ai" -> "audio_ai"
-            else -> "auto"
+            else -> "fast_1"
         }
     }
 
     fun engineLabel(key: String): String {
-        if (key.trim().lowercase() == "native_fa") return "زیرنویس فارسی آماده (انسانی)"
+        if (key.trim().lowercase() == "native_fa") return "زیرنویس فارسی آماده"
         val norm = normalizeEngineKey(key)
-        return ENGINES.firstOrNull { it.first == norm }?.second ?: "خودکار"
-    }
-
-    // ارسال کلیپ صوتی استخراج‌شده از پلیر (WAV) برای تشخیص زبان ژاپنی/انگلیسی و ترجمه مستقیم به فارسی
-    fun translateAudioWav(wavBytes: ByteArray): Pair<String, String> {
-        return try {
-            val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-            val body = JSONObject().put("audio_b64", b64)
-            val req = Request.Builder()
-                .url("${RemoteConfig.panelBaseUrl()}/api/translate-audio")
-                .post(body.toString().toRequestBody(JSON_MEDIA))
-                .header("User-Agent", AnimeScraper.UA)
-                .build()
-            audioHttp.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string() ?: "{}"
-                val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-                if (!resp.isSuccessful) {
-                    val code = resp.code
-                    val msg = if (code == 404) "سرور نیاز به آپدیت دارد" else "سرویس موقتاً در دسترس نیست ($code)"
-                    return "" to "err:$msg"
-                }
-                val tr = obj.optString("translated", "").trim()
-                tr to "audio_ai"
-            }
-        } catch (_: Exception) {
-            "" to "err:خطا در اتصال به سرور تشخیص صدا"
-        }
+        return ENGINES.firstOrNull { it.first == norm }?.second ?: "مترجم سریع ۱ (روان و محاوره‌ای)"
     }
 
     // دریافت و ترجمه دسته‌ای زیرنویس اصلی قسمت (VTT/SRT/ASS) با سینک دقیق 0ms
@@ -104,7 +60,7 @@ object SubtitleTranslator {
         animeTitle: String,
         episodeNum: String,
         subUrl: String?,
-        engine: String = "auto",
+        engine: String = "fast_1",
         streamUrl: String? = null,
         referer: String? = null
     ): Pair<List<SubtitleCue>, String> {
@@ -143,43 +99,16 @@ object SubtitleTranslator {
         }
     }
 
-    // ترجمه فوری مستقیم (~150ms) برای جلوگیری از عقب‌ماندگی زیرنویس
-    fun translateFastPreview(sourceText: String): Pair<String, String>? {
-        val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
-        if (cleaned.isBlank()) return null
-        translateMicrosoft(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_1" }
-        translateGoogle(cleaned)?.let { return polishPersian(it, colloquial = true) to "fast_2" }
-        translateViaPanelServer(cleaned, "fast_1")?.let { return it }
-        return null
-    }
-
-    fun translateLiveLine(sourceText: String, engine: String = "auto"): Pair<String, String> {
+    fun translateLiveLine(sourceText: String, engine: String = "fast_1"): Pair<String, String> {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
         val eng = normalizeEngineKey(engine)
 
-        // فقط برای مترجم هوشمند Kuro از سرور استفاده کن تا فارسی کاملاً تهرانی و محاوره‌ای برگردد
-        if (eng == "smart_ai") {
-            val srv = translateViaPanelServer(cleaned, "smart_ai")
-            if (srv != null && srv.first.isNotBlank()) return srv
-        }
-
-        // برای سایر موتورها ابتدا مستقیم از گوشی با تایم‌اوت کوتاه (~180ms، بدون تاخیر رفت‌وبرگشت سرور)
-        val order = when (eng) {
-            "fast_1" -> listOf("fast_1", "fast_2", "fast_3", "fast_4")
-            "fast_2" -> listOf("fast_2", "fast_1", "fast_3", "fast_4")
-            "fast_3" -> listOf("fast_3", "fast_2", "fast_1", "fast_4")
-            "fast_4" -> listOf("fast_4", "fast_2", "fast_1", "fast_3")
-            else -> listOf("fast_1", "fast_2", "fast_3", "fast_4")
-        }
-
+        val order = if (eng == "fast_2") listOf("fast_2", "fast_1") else listOf("fast_1", "fast_2")
         for (item in order) {
             val res = when (item) {
                 "fast_1" -> translateMicrosoft(cleaned)
-                "fast_2" -> translateGoogle(cleaned)
-                "fast_3" -> translateLingva(cleaned)
-                "fast_4" -> translateMyMemory(cleaned)
-                else -> null
+                else -> translateGoogle(cleaned)
             }
             if (!res.isNullOrBlank()) {
                 return polishPersian(res, colloquial = true) to item
@@ -187,7 +116,7 @@ object SubtitleTranslator {
         }
 
         // پشتیبان سرور در صورت اختلال مستقیم شبکه
-        val srvFallback = translateViaPanelServer(cleaned, if (eng == "auto") "fast_1" else eng)
+        val srvFallback = translateViaPanelServer(cleaned, eng)
         if (srvFallback != null && srvFallback.first.isNotBlank()) return srvFallback
 
         return "" to "failed"
@@ -197,7 +126,7 @@ object SubtitleTranslator {
         return try {
             val body = JSONObject()
                 .put("text", text)
-                .put("engine", engine)
+                .put("engine", normalizeEngineKey(engine))
             val req = Request.Builder()
                 .url("${RemoteConfig.panelBaseUrl()}/api/translate-line")
                 .post(body.toString().toRequestBody(JSON_MEDIA))
@@ -210,8 +139,7 @@ object SubtitleTranslator {
                 val rawUsed = obj.optString("engine", engine).trim().substringAfter(":")
                 val normUsed = normalizeEngineKey(rawUsed)
                 if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) {
-                    val isAi = normUsed == "smart_ai"
-                    polishPersian(tr, colloquial = !isAi) to normUsed
+                    polishPersian(tr, colloquial = true) to normUsed
                 } else {
                     null
                 }
@@ -290,42 +218,6 @@ object SubtitleTranslator {
         }
     }
 
-    private fun translateLingva(line: String): String? {
-        val q = URLEncoder.encode(line, "UTF-8").replace("+", "%20")
-        val hosts = listOf("https://lingva.ml", "https://lingva.lunar.icu", "https://translate.plausibility.cloud")
-        for (host in hosts) {
-            try {
-                val req = Request.Builder().url("$host/api/v1/auto/fa/$q").header("User-Agent", AnimeScraper.UA).build()
-                directHttp.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val tr = JSONObject(resp.body?.string() ?: "{}").optString("translation", "").trim()
-                    if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) return tr
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return null
-    }
-
-    private fun translateMyMemory(line: String): String? {
-        return try {
-            val q = URLEncoder.encode(line.take(400), "UTF-8")
-            val req = Request.Builder()
-                .url("https://api.mymemory.translated.net/get?q=$q&langpair=en|fa")
-                .header("User-Agent", AnimeScraper.UA)
-                .build()
-            directHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val obj = JSONObject(resp.body?.string() ?: "{}")
-                if (obj.optInt("responseStatus", 0) != 200) return null
-                val txt = obj.optJSONObject("responseData")?.optString("translatedText", "")?.trim() ?: return null
-                if (txt.isNotBlank() && !txt.contains("MYMEMORY WARNING", true) && txt.any { it in '\u0600'..'\u06FF' }) txt else null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun polishPersian(input: String, colloquial: Boolean): String {
         var s = input
             .replace("\u064A", "\u06CC")
@@ -351,9 +243,12 @@ object SubtitleTranslator {
                 "لطفا ترک میکنی؟" to "بی‌زحمت می‌ری بیرون؟", "لطفاً ترک می‌کنی؟" to "بی‌زحمت می‌ری بیرون؟",
                 "ترک می‌کنی؟" to "می‌ری بیرون؟", "ترک میکنی؟" to "می‌ری بیرون؟",
                 "مرا تنها بگذار" to "تنهام بذار", "من را تنها بگذار" to "تنهام بذار",
+                "مرا ببخش" to "ببخشید", "مرا ببخشید" to "ببخشید",
                 "چه خبر است" to "چه خبره", "چطور هستی" to "چطوری", "حالت چطور است" to "حالت چطوره",
                 "من متاسفم" to "ببخشید", "من متأسفم" to "ببخشید", "خیلی متاسفم" to "خیلی ببخشید", "خیلی متأسفم" to "خیلی ببخشید",
-                "ممنون هستم" to "ممنونم", "تشکر می‌کنم" to "ممنونم",
+                "ممنون هستم" to "ممنونم", "تشکر می‌کنم" to "ممنونم", "خداحافظی می‌کنم" to "خداحافظ",
+                "درست است" to "درسته", "واقعاً؟" to "جدی؟", "عجله کن" to "زود باش",
+                "مراقب باش" to "حواست باشه", "نگران نباش" to "غصه نخور", "مشکلی نیست" to "اشکالی نداره",
                 "مرا " to "منو ", " مرا" to " منو",
                 "به من " to "بهم ", "به تو " to "بهت ", "به او " to "بهش ",
                 "به ما " to "بهمون ", "به شما " to "بهتون ", "به آن‌ها " to "بهشون ", "به آنها " to "بهشون ",
