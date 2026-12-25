@@ -26,7 +26,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.graphics.Canvas
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -223,7 +225,7 @@ class PlayerActivity : ComponentActivity() {
                     mainHandler.removeCallbacks(syncedSubTicker)
                     mainHandler.post(syncedSubTicker)
                 }
-            } else {
+            } else if (lastOcrNorm.isBlank()) {
                 activeEngineStatus = "حالت پشتیبان OCR (${SubtitleTranslator.engineLabel(eng)})"
             }
         }
@@ -277,33 +279,72 @@ class PlayerActivity : ComponentActivity() {
         return common.toFloat() / maxOf(aWords.size, bWords.size) >= 0.62f
     }
 
+    private fun findTextureView(view: View?): TextureView? {
+        if (view is TextureView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val found = findTextureView(view.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
     private fun captureAndTranslateFrame() {
         val pv = playerViewRef
         val mpTv = mpTextureViewRef
+        val wv = embedWebView
+
         val exoReadyPlaying = exoPlayer?.let { it.isPlaying || (it.playbackState == Player.STATE_READY && it.playWhenReady) } == true
         val activeTv: TextureView? = when {
-            pv?.visibility == View.VISIBLE && exoReadyPlaying -> pv.videoSurfaceView as? TextureView
+            pv?.visibility == View.VISIBLE && exoReadyPlaying -> (pv.videoSurfaceView as? TextureView) ?: findTextureView(pv)
             mpTv?.visibility == View.VISIBLE && mpPrepared && mediaPlayer?.isPlaying == true -> mpTv
             else -> null
         }
-        if (activeTv == null || !activeTv.isAvailable) return
+
+        val useWebCapture = (activeTv == null || !activeTv.isAvailable) && wv != null && wv.visibility == View.VISIBLE && wv.width > 100 && wv.height > 100
+        if (!useWebCapture && (activeTv == null || !activeTv.isAvailable)) {
+            return
+        }
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(960, 540)
+            if (useWebCapture && wv != null) {
+                val bw = wv.width.coerceAtMost(960)
+                val bh = wv.height.coerceAtMost(540)
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                    val c = Canvas(bmp)
+                    c.scale(bw.toFloat() / wv.width.toFloat(), bh.toFloat() / wv.height.toFloat())
+                    wv.draw(c)
+                }
+            } else if (activeTv != null) {
+                activeTv.bitmap ?: activeTv.getBitmap(960, 540)
+            } else {
+                null
+            }
         } catch (_: Exception) {
             null
         }
+
         if (full == null || full.width < 48 || full.height < 48) {
             ocrBusy.set(false)
             return
         }
 
-        val cropTop = (full.height * 0.65f).toInt().coerceIn(0, full.height - 20)
+        val cropTop = (full.height * 0.60f).toInt().coerceIn(0, full.height - 20)
         val cropHeight = (full.height - cropTop).coerceAtLeast(20)
         val cropW = full.width
         val cropped: Bitmap = try {
-            Bitmap.createBitmap(full, 0, cropTop, cropW, cropHeight)
+            val rawCrop = Bitmap.createBitmap(full, 0, cropTop, cropW, cropHeight)
+            if (rawCrop.width > 1024) {
+                val targetW = 1024
+                val targetH = (rawCrop.height * (1024f / rawCrop.width)).toInt().coerceAtLeast(20)
+                val scaled = Bitmap.createScaledBitmap(rawCrop, targetW, targetH, true)
+                rawCrop.recycle()
+                scaled
+            } else {
+                rawCrop
+            }
         } catch (_: Exception) {
             full.recycle()
             ocrBusy.set(false)
@@ -311,77 +352,98 @@ class PlayerActivity : ComponentActivity() {
         }
         full.recycle()
 
-        val recognizer = textRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
-            textRecognizer = it
+        val recognizer = try {
+            textRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+                textRecognizer = it
+            }
+        } catch (e: Exception) {
+            activeEngineStatus = "خطا در راه‌اندازی OCR: ${e.message?.take(45)}"
+            cropped.recycle()
+            ocrBusy.set(false)
+            return
         }
-        recognizer.process(InputImage.fromBitmap(cropped, 0))
-            .addOnSuccessListener { result ->
-                val validLines = result.textBlocks
-                    .flatMap { it.lines }
-                    .filter { ln ->
-                        val box = ln.boundingBox
-                        if (box == null) true
-                        else {
-                            val h = box.height()
-                            val centerX = (box.left + box.right) / 2f
-                            h >= 8 && centerX > cropW * 0.03f && centerX < cropW * 0.97f
-                        }
-                    }
-                    .sortedBy { it.boundingBox?.top ?: 0 }
-                    .map { it.text.trim() }
-                    .filter { it.isNotEmpty() }
 
-                val joined = validLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
-                val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
-
-                if (letterCount < 3) {
-                    emptyOcrTicks++
-                    if (emptyOcrTicks >= 3) {
-                        lastOcrNorm = ""
-                        liveSubBoxRef?.visibility = View.GONE
-                    }
-                    return@addOnSuccessListener
-                }
-
-                emptyOcrTicks = 0
-                val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
-                if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) {
-                    return@addOnSuccessListener
-                }
-
-                lastOcrNorm = norm
-                activeTransJob?.cancel()
-
-                val engSnapshot = SubtitleTranslator.normalizeEngineKey(selectedEngine)
-                val cacheKey = "$engSnapshot:$norm"
-                val cached = liveTransCache[cacheKey]
-                if (cached != null) {
-                    showLivePersianSub(cached)
-                    return@addOnSuccessListener
-                }
-
-                val targetNorm = norm
-                activeTransJob = lifecycleScope.launch(Dispatchers.IO) {
-                    val (fa, usedEng) = SubtitleTranslator.translateLiveLine(joined, engSnapshot)
-                    if (fa.isNotBlank()) {
-                        if (liveTransCache.size > 600) liveTransCache.clear()
-                        liveTransCache[cacheKey] = fa
-                        val cleanEng = SubtitleTranslator.normalizeEngineKey(usedEng.substringAfter(":"))
-                        activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
-                        withContext(Dispatchers.Main) {
-                            if (persianSubEnabled && (lastOcrNorm == targetNorm || isSimilar(lastOcrNorm, targetNorm))) {
-                                showLivePersianSub(fa)
+        val finalCropW = cropped.width
+        try {
+            recognizer.process(InputImage.fromBitmap(cropped, 0))
+                .addOnSuccessListener { result ->
+                    val validLines = result.textBlocks
+                        .flatMap { it.lines }
+                        .filter { ln ->
+                            val box = ln.boundingBox
+                            if (box == null) true
+                            else {
+                                val h = box.height()
+                                val centerX = (box.left + box.right) / 2f
+                                h >= 6 && centerX > finalCropW * 0.02f && centerX < finalCropW * 0.98f
                             }
                         }
-                    } else {
-                        activeEngineStatus = "خطا در اتصال مترجم (فیلترشکن یا اینترنت را بررسی کنید)"
+                        .sortedBy { it.boundingBox?.top ?: 0 }
+                        .map { it.text.trim() }
+                        .filter { it.isNotEmpty() }
+
+                    val joined = validLines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+                    val letterCount = joined.count { it in 'a'..'z' || it in 'A'..'Z' }
+
+                    if (letterCount < 3) {
+                        emptyOcrTicks++
+                        if (emptyOcrTicks >= 3) {
+                            lastOcrNorm = ""
+                            liveSubBoxRef?.visibility = View.GONE
+                        }
+                        return@addOnSuccessListener
+                    }
+
+                    emptyOcrTicks = 0
+                    val norm = joined.lowercase().replace(Regex("[^a-z0-9\\s']"), " ").replace(Regex("\\s+"), " ").trim()
+                    if (norm.length < 3 || isSimilar(norm, lastOcrNorm)) {
+                        return@addOnSuccessListener
+                    }
+
+                    lastOcrNorm = norm
+                    activeTransJob?.cancel()
+
+                    val engSnapshot = SubtitleTranslator.normalizeEngineKey(selectedEngine)
+                    val cacheKey = "$engSnapshot:$norm"
+                    val cached = liveTransCache[cacheKey]
+                    if (cached != null) {
+                        showLivePersianSub(cached)
+                        return@addOnSuccessListener
+                    }
+
+                    val targetNorm = norm
+                    activeEngineStatus = "در حال ترجمه: ${joined.take(28)}..."
+                    activeTransJob = lifecycleScope.launch(Dispatchers.IO) {
+                        val (fa, usedEng) = SubtitleTranslator.translateLiveLine(joined, engSnapshot)
+                        if (fa.isNotBlank()) {
+                            if (liveTransCache.size > 600) liveTransCache.clear()
+                            liveTransCache[cacheKey] = fa
+                            val cleanEng = SubtitleTranslator.normalizeEngineKey(usedEng.substringAfter(":"))
+                            activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
+                            withContext(Dispatchers.Main) {
+                                if (persianSubEnabled && (lastOcrNorm == targetNorm || isSimilar(lastOcrNorm, targetNorm))) {
+                                    showLivePersianSub(fa)
+                                }
+                            }
+                        } else {
+                            // اجازه تلاش مجدد در فریم بعدی
+                            if (lastOcrNorm == targetNorm) lastOcrNorm = ""
+                            activeEngineStatus = "خطا در اتصال مترجم (فیلترشکن یا اینترنت را بررسی کنید)"
+                        }
                     }
                 }
-            }
-            .addOnCompleteListener {
-                cropped.recycle()
-                ocrBusy.set(false)
-            }
+                .addOnFailureListener { e ->
+                    activeEngineStatus = "خطای OCR: ${e.message?.take(50) ?: "نامشخص"}"
+                }
+                .addOnCompleteListener {
+                    cropped.recycle()
+                    ocrBusy.set(false)
+                }
+        } catch (e: Exception) {
+            activeEngineStatus = "خطای OCR: ${e.message?.take(50) ?: "نامشخص"}"
+            cropped.recycle()
+            ocrBusy.set(false)
+        }
     }
 
     private fun showLivePersianSub(faText: String) {
@@ -1190,6 +1252,8 @@ class PlayerActivity : ComponentActivity() {
             isClickable = false
             isFocusable = false
             setPadding(dp(22), dp(9), dp(22), dp(9))
+            elevation = dp(16).toFloat()
+            translationZ = dp(16).toFloat()
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F20A0D14"))
                 cornerRadius = dp(10).toFloat()
@@ -1418,6 +1482,8 @@ class PlayerActivity : ComponentActivity() {
         )
 
         setContentView(root)
+        mainHandler.removeCallbacks(liveOcrTicker)
+        mainHandler.postDelayed(liveOcrTicker, 200)
 
         fun startNativePlayback(streamUrl: String, reqHeaders: Map<String, String>) {
             val iframeOrigin = extractOrigin(currentEmbedUrl ?: epUrl)
