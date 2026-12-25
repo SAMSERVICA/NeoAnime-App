@@ -14,17 +14,17 @@ data class SubtitleCue(val startMs: Long, val endMs: Long, val text: String)
 object SubtitleTranslator {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val fastHttp = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(9, TimeUnit.SECONDS)
         .build()
 
     private val directHttp = OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(3200, TimeUnit.MILLISECONDS)
-        .writeTimeout(2500, TimeUnit.MILLISECONDS)
-        .callTimeout(3800, TimeUnit.MILLISECONDS)
+        .connectTimeout(2200, TimeUnit.MILLISECONDS)
+        .readTimeout(2800, TimeUnit.MILLISECONDS)
+        .writeTimeout(2200, TimeUnit.MILLISECONDS)
+        .callTimeout(3500, TimeUnit.MILLISECONDS)
         .build()
 
     private val batchHttp = OkHttpClient.Builder()
@@ -36,6 +36,15 @@ object SubtitleTranslator {
 
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
+    @Volatile private var directFailCount: Int = 0
+    @Volatile private var directBlockedUntilMs: Long = 0L
+
+    fun warmup() {
+        try {
+            getEdgeToken()
+        } catch (_: Exception) {
+        }
+    }
 
     val ENGINES = listOf(
         "fast_1" to "مترجم سریع ۱ (روان و محاوره‌ای)",
@@ -103,6 +112,13 @@ object SubtitleTranslator {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
         val eng = normalizeEngineKey(engine)
+        val now = System.currentTimeMillis()
+
+        // اگر مسیر مستقیم روی این شبکه مسدود/کند است، بدون اتلاف وقت مستقیم از سرور ترجمه کن
+        if (now < directBlockedUntilMs) {
+            val srvFast = translateViaPanelServer(cleaned, eng)
+            if (srvFast != null && srvFast.first.isNotBlank()) return srvFast
+        }
 
         val order = if (eng == "fast_2") listOf("fast_2", "fast_1") else listOf("fast_1", "fast_2")
         for (item in order) {
@@ -111,8 +127,14 @@ object SubtitleTranslator {
                 else -> translateGoogle(cleaned)
             }
             if (!res.isNullOrBlank()) {
+                directFailCount = 0
                 return polishPersian(res, colloquial = true) to item
             }
+        }
+
+        directFailCount++
+        if (directFailCount >= 2) {
+            directBlockedUntilMs = now + 90_000L
         }
 
         // پشتیبان سرور در صورت اختلال مستقیم شبکه

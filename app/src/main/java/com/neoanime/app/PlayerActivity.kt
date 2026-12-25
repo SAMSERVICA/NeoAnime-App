@@ -122,6 +122,7 @@ class PlayerActivity : ComponentActivity() {
     @Volatile private var lastOcrNorm = ""
     @Volatile private var pendingOcrNorm = ""
     private var emptyOcrTicks = 0
+    @Volatile private var hasSeenNativeCue = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val adDomains = listOf(
@@ -235,7 +236,7 @@ class PlayerActivity : ComponentActivity() {
                 if (persianSubEnabled && syncedCues.isEmpty()) {
                     captureAndTranslateFrame()
                 }
-                mainHandler.postDelayed(this, 100)
+                mainHandler.postDelayed(this, 150)
             }
         }
     }
@@ -273,14 +274,15 @@ class PlayerActivity : ComponentActivity() {
         val bWords = b.split(" ").filter { it.length >= 2 }.toSet()
         if (aWords.isEmpty() || bWords.isEmpty()) return a == b
         val common = aWords.intersect(bWords).size
-        return common.toFloat() / maxOf(aWords.size, bWords.size) >= 0.80f
+        return common.toFloat() / maxOf(aWords.size, bWords.size) >= 0.62f
     }
 
     private fun captureAndTranslateFrame() {
         val pv = playerViewRef
         val mpTv = mpTextureViewRef
+        val exoReadyPlaying = exoPlayer?.let { it.isPlaying || (it.playbackState == Player.STATE_READY && it.playWhenReady) } == true
         val activeTv: TextureView? = when {
-            pv?.visibility == View.VISIBLE && exoPlayer?.isPlaying == true -> pv.videoSurfaceView as? TextureView
+            pv?.visibility == View.VISIBLE && exoReadyPlaying -> pv.videoSurfaceView as? TextureView
             mpTv?.visibility == View.VISIBLE && mpPrepared && mediaPlayer?.isPlaying == true -> mpTv
             else -> null
         }
@@ -288,7 +290,7 @@ class PlayerActivity : ComponentActivity() {
         if (!ocrBusy.compareAndSet(false, true)) return
 
         val full: Bitmap? = try {
-            activeTv.getBitmap(768, 432)
+            activeTv.getBitmap(960, 540)
         } catch (_: Exception) {
             null
         }
@@ -334,7 +336,7 @@ class PlayerActivity : ComponentActivity() {
 
                 if (letterCount < 3) {
                     emptyOcrTicks++
-                    if (emptyOcrTicks >= 1) {
+                    if (emptyOcrTicks >= 3) {
                         lastOcrNorm = ""
                         liveSubBoxRef?.visibility = View.GONE
                     }
@@ -367,10 +369,12 @@ class PlayerActivity : ComponentActivity() {
                         val cleanEng = SubtitleTranslator.normalizeEngineKey(usedEng.substringAfter(":"))
                         activeEngineStatus = "مترجم فعال: ${SubtitleTranslator.engineLabel(cleanEng)} ✓"
                         withContext(Dispatchers.Main) {
-                            if (persianSubEnabled && lastOcrNorm == targetNorm) {
+                            if (persianSubEnabled && (lastOcrNorm == targetNorm || isSimilar(lastOcrNorm, targetNorm))) {
                                 showLivePersianSub(fa)
                             }
                         }
+                    } else {
+                        activeEngineStatus = "خطا در اتصال مترجم (فیلترشکن یا اینترنت را بررسی کنید)"
                     }
                 }
             }
@@ -720,18 +724,31 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun killWebViewPlayback() {
+        embedWebView?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            onPause()
+            visibility = View.GONE
+        }
+    }
+
     private fun switchToBuiltInWebPlayer(embedTarget: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             exoStallWatchdog?.let { mainHandler.removeCallbacks(it) }
             activePlayerMode = 2
-            exoPlayer?.playWhenReady = false
+            exoPlayer?.stop()
+            exoPlayer?.release()
+            exoPlayer = null
+            playerViewRef?.player = null
             releaseMediaPlayer()
             mpControlsOverlay?.visibility = View.GONE
             playerViewRef?.visibility = View.GONE
             mpTextureViewRef?.visibility = View.GONE
             loadingOverlayRef?.visibility = View.GONE
             embedWebView?.apply {
+                onResume()
                 visibility = View.VISIBLE
                 val ref = intent.getStringExtra("ep_url") ?: embedTarget
                 loadUrl(embedTarget, mapOf("Referer" to ref))
@@ -809,9 +826,13 @@ class PlayerActivity : ComponentActivity() {
         mpTextureView: TextureView,
         loadingOverlay: View
     ) {
+        exoStallWatchdog?.let { mainHandler.removeCallbacks(it) }
         activePlayerMode = 1
-        exoPlayer?.playWhenReady = false
-        embedWebView?.visibility = View.GONE
+        exoPlayer?.stop()
+        exoPlayer?.release()
+        exoPlayer = null
+        playerView.player = null
+        killWebViewPlayback()
         playerView.visibility = View.GONE
         mpTextureView.visibility = View.VISIBLE
         mpControlsOverlay?.visibility = View.VISIBLE
@@ -863,6 +884,9 @@ class PlayerActivity : ComponentActivity() {
                         mpPlayPauseBtn?.text = "❚❚"
                         mainHandler.removeCallbacks(mpProgressRunnable)
                         mainHandler.post(mpProgressRunnable)
+                        if (persianSubEnabled && syncedCues.isEmpty()) {
+                            mainHandler.post { captureAndTranslateFrame() }
+                        }
                         scheduleHideMpControls()
                     }
                     setOnErrorListener { _, _, _ ->
@@ -970,12 +994,17 @@ class PlayerActivity : ComponentActivity() {
                             if (!currentUrl.isNullOrBlank()) {
                                 activePlayerMode = 0
                                 releaseMediaPlayer()
+                                killWebViewPlayback()
                                 mpControlsOverlay?.visibility = View.GONE
-                                embedWebView?.visibility = View.GONE
                                 mpTextureView.visibility = View.GONE
                                 loadingOverlay.visibility = View.GONE
                                 playerView.visibility = View.VISIBLE
-                                exoPlayer?.playWhenReady = true
+                                if (exoPlayer != null) {
+                                    exoPlayer?.playWhenReady = true
+                                } else {
+                                    val refMap = capturedReferer?.let { mapOf("Referer" to it) } ?: emptyMap()
+                                    playNativeCallback?.invoke(currentUrl, refMap)
+                                }
                                 liveSubBoxRef?.bringToFront()
                                 topBarRef?.bringToFront()
                             } else {
@@ -1072,6 +1101,20 @@ class PlayerActivity : ComponentActivity() {
         persianSubEnabled = subtitlesEnabled
         selectedEngine = SubtitleTranslator.normalizeEngineKey(sp.getString("sub_engine", intent.getStringExtra("default_engine") ?: "fast_1"))
         activeEngineStatus = "موتور فعال: ${SubtitleTranslator.engineLabel(selectedEngine)} ✓"
+
+        // پیش‌بارگذاری همزمان مترجم، OCR و زیرنویس سینک‌شده از لحظهٔ صفر (قبل از شروع پخش ویدیو)
+        if (persianSubEnabled) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                SubtitleTranslator.warmup()
+            }
+            try {
+                if (textRecognizer == null) {
+                    textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                }
+            } catch (_: Exception) {
+            }
+            startSyncedSubtitleLoad()
+        }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1391,8 +1434,11 @@ class PlayerActivity : ComponentActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 activePlayerMode = 0
-                embedWebView?.stopLoading()
-                embedWebView?.visibility = View.GONE
+                hasSeenNativeCue = false
+                releaseMediaPlayer()
+                mpControlsOverlay?.visibility = View.GONE
+                mpTextureView.visibility = View.GONE
+                killWebViewPlayback()
                 playerView.visibility = View.VISIBLE
 
                 val safeHeaders = HashMap<String, String>()
@@ -1429,6 +1475,14 @@ class PlayerActivity : ComponentActivity() {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
                             mainHandler.removeCallbacks(watchdog)
+                            if (persianSubEnabled && syncedCues.isEmpty()) {
+                                mainHandler.post { captureAndTranslateFrame() }
+                            }
+                        }
+                    }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying && persianSubEnabled && syncedCues.isEmpty()) {
+                            mainHandler.post { captureAndTranslateFrame() }
                         }
                     }
                     override fun onCues(cueGroup: CueGroup) {
@@ -1441,9 +1495,10 @@ class PlayerActivity : ComponentActivity() {
                             .replace(Regex("\\s+"), " ")
                             .trim()
                         if (rawLine.isBlank()) {
-                            liveSubBoxRef?.visibility = View.GONE
+                            if (hasSeenNativeCue) liveSubBoxRef?.visibility = View.GONE
                             return
                         }
+                        hasSeenNativeCue = true
                         if (rawLine.any { it in '\u0600'..'\u06FF' }) {
                             showLivePersianSub(rawLine)
                             return
@@ -1482,9 +1537,12 @@ class PlayerActivity : ComponentActivity() {
                 topBarRef?.bringToFront()
                 mainHandler.removeCallbacks(syncedSubTicker)
                 mainHandler.post(syncedSubTicker)
-                startSyncedSubtitleLoad()
+                // اگر لینک m3u8 یا زیرنویس تازه رسیده و هنوز زیرنویس سینک نشده، یک‌بار با لینک استریم هم بررسی کن
+                if (syncedCues.isEmpty() && (streamUrl.contains(".m3u8", true) || AnimeScraper.lastResolvedSubUrl != null)) {
+                    startSyncedSubtitleLoad(forceReload = true)
+                }
                 mainHandler.removeCallbacks(liveOcrTicker)
-                mainHandler.postDelayed(liveOcrTicker, 400)
+                mainHandler.post(liveOcrTicker)
             }
         }
 
@@ -1517,8 +1575,12 @@ class PlayerActivity : ComponentActivity() {
                     }
                 }
                 val isVideoStream = (low.contains(".m3u8") || low.contains(".mp4") || low.contains("/stream/")) && !low.contains(".ts") && !low.contains("ads")
-                if (isVideoStream && activePlayerMode != 2 && u !in failedStreamUrls && streamCaptured.compareAndSet(false, true)) {
-                    startNativePlayback(u, request.requestHeaders ?: emptyMap())
+                if (isVideoStream && activePlayerMode != 2 && u !in failedStreamUrls) {
+                    if (streamCaptured.compareAndSet(false, true)) {
+                        startNativePlayback(u, request.requestHeaders ?: emptyMap())
+                    }
+                    // جلوگیری قطعی از پخش همزمان ویدیو در WebView پس‌زمینه
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -1556,6 +1618,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPause() {
         mainHandler.removeCallbacks(liveOcrTicker)
         mainHandler.removeCallbacks(syncedSubTicker)
+        if (activePlayerMode == 2) embedWebView?.onPause()
         super.onPause()
     }
 
