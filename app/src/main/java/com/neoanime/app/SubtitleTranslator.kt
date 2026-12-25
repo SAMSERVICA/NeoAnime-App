@@ -480,7 +480,7 @@ object SubtitleTranslator {
             s = Regex("([\\u0600-\\u06FF])\\s+است([؟!.،]*)$").replace(s) { m ->
                 val ch = m.groupValues[1]
                 val punc = m.groupValues[2]
-                if (ch == 'ه' || ch == 'ا' || ch == 'و') "${ch}‌ست$punc" else "${ch}ه$punc"
+                if (ch == "ه" || ch == "ا" || ch == "و") "${ch}‌ست$punc" else "${ch}ه$punc"
             }
         }
         return s.replace(Regex("[ \\t]+"), " ").trim()
