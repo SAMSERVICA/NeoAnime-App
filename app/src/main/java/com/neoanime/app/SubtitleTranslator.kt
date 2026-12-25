@@ -27,6 +27,13 @@ object SubtitleTranslator {
         .callTimeout(3500, TimeUnit.MILLISECONDS)
         .build()
 
+    private val msHttp = OkHttpClient.Builder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1800, TimeUnit.MILLISECONDS)
+        .writeTimeout(1500, TimeUnit.MILLISECONDS)
+        .callTimeout(2200, TimeUnit.MILLISECONDS)
+        .build()
+
     private val batchHttp = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(22, TimeUnit.SECONDS)
@@ -34,14 +41,20 @@ object SubtitleTranslator {
         .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    private const val EDGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+
     @Volatile private var edgeToken: String = ""
     @Volatile private var edgeTokenExp: Long = 0L
+    @Volatile private var msFailCount: Int = 0
+    @Volatile private var msBlockedUntilMs: Long = 0L
     @Volatile private var directFailCount: Int = 0
     @Volatile private var directBlockedUntilMs: Long = 0L
 
     fun warmup() {
         try {
-            getEdgeToken()
+            if (System.currentTimeMillis() >= msBlockedUntilMs) {
+                getEdgeToken()
+            }
         } catch (_: Exception) {
         }
     }
@@ -112,23 +125,48 @@ object SubtitleTranslator {
         val cleaned = sourceText.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return "" to "none"
         val eng = normalizeEngineKey(engine)
+        val wantColloquial = (eng == "fast_1")
         val now = System.currentTimeMillis()
 
         // اگر مسیر مستقیم روی این شبکه مسدود/کند است، بدون اتلاف وقت مستقیم از سرور ترجمه کن
         if (now < directBlockedUntilMs) {
-            val srvFast = translateViaPanelServer(cleaned, eng)
+            val srvFast = translateViaPanelServer(cleaned, eng, wantColloquial)
             if (srvFast != null && srvFast.first.isNotBlank()) return srvFast
         }
 
-        val order = if (eng == "fast_2") listOf("fast_2", "fast_1") else listOf("fast_1", "fast_2")
-        for (item in order) {
-            val res = when (item) {
-                "fast_1" -> translateMicrosoft(cleaned)
-                else -> translateGoogle(cleaned)
+        if (eng == "fast_1") {
+            // اولویت با Microsoft Edge (فقط اگر روی این شبکه مسدود/کند نباشد)
+            if (now >= msBlockedUntilMs) {
+                val msRes = translateMicrosoft(cleaned)
+                if (!msRes.isNullOrBlank()) {
+                    msFailCount = 0
+                    directFailCount = 0
+                    return polishPersian(msRes, colloquial = true) to "fast_1"
+                }
+                msFailCount++
+                if (msFailCount >= 2) {
+                    msBlockedUntilMs = now + 120_000L
+                }
             }
-            if (!res.isNullOrBlank()) {
+            // جایگزین فوری بدون مکث برای مترجم ۱ با لحن محاوره‌ای
+            val gRes = translateGoogle(cleaned)
+            if (!gRes.isNullOrBlank()) {
                 directFailCount = 0
-                return polishPersian(res, colloquial = true) to item
+                return polishPersian(gRes, colloquial = true) to "fast_1"
+            }
+        } else {
+            val gRes = translateGoogle(cleaned)
+            if (!gRes.isNullOrBlank()) {
+                directFailCount = 0
+                return polishPersian(gRes, colloquial = false) to "fast_2"
+            }
+            if (now >= msBlockedUntilMs) {
+                val msRes = translateMicrosoft(cleaned)
+                if (!msRes.isNullOrBlank()) {
+                    msFailCount = 0
+                    directFailCount = 0
+                    return polishPersian(msRes, colloquial = false) to "fast_2"
+                }
             }
         }
 
@@ -138,13 +176,13 @@ object SubtitleTranslator {
         }
 
         // پشتیبان سرور در صورت اختلال مستقیم شبکه
-        val srvFallback = translateViaPanelServer(cleaned, eng)
+        val srvFallback = translateViaPanelServer(cleaned, eng, wantColloquial)
         if (srvFallback != null && srvFallback.first.isNotBlank()) return srvFallback
 
         return "" to "failed"
     }
 
-    private fun translateViaPanelServer(text: String, engine: String): Pair<String, String>? {
+    private fun translateViaPanelServer(text: String, engine: String, colloquial: Boolean): Pair<String, String>? {
         return try {
             val body = JSONObject()
                 .put("text", text)
@@ -161,7 +199,7 @@ object SubtitleTranslator {
                 val rawUsed = obj.optString("engine", engine).trim().substringAfter(":")
                 val normUsed = normalizeEngineKey(rawUsed)
                 if (tr.isNotBlank() && tr.any { it in '\u0600'..'\u06FF' }) {
-                    polishPersian(tr, colloquial = true) to normUsed
+                    polishPersian(tr, colloquial = colloquial) to normUsed
                 } else {
                     null
                 }
@@ -177,18 +215,24 @@ object SubtitleTranslator {
         return try {
             val req = Request.Builder()
                 .url("https://edge.microsoft.com/translate/auth")
-                .header("User-Agent", AnimeScraper.UA)
+                .header("User-Agent", EDGE_UA)
                 .build()
-            directHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+            msHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    edgeToken = ""
+                    edgeTokenExp = 0L
+                    return null
+                }
                 val tok = resp.body?.string()?.trim() ?: return null
                 if (tok.isNotBlank()) {
                     edgeToken = tok
-                    edgeTokenExp = now + 480_000L
+                    edgeTokenExp = now + 420_000L
                     tok
                 } else null
             }
         } catch (_: Exception) {
+            edgeToken = ""
+            edgeTokenExp = 0L
             null
         }
     }
@@ -198,12 +242,17 @@ object SubtitleTranslator {
             val tok = getEdgeToken() ?: return null
             val arr = JSONArray().put(JSONObject().put("Text", line))
             val req = Request.Builder()
-                .url("https://api-edge.cognitive.microsofttranslator.com/translate?from=&to=fa&api-version=3.0")
+                .url("https://api-edge.cognitive.microsofttranslator.com/translate?to=fa&api-version=3.0")
                 .post(arr.toString().toRequestBody(JSON_MEDIA))
                 .header("Authorization", "Bearer $tok")
-                .header("User-Agent", AnimeScraper.UA)
+                .header("User-Agent", EDGE_UA)
                 .build()
-            directHttp.newCall(req).execute().use { resp ->
+            msHttp.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    edgeToken = ""
+                    edgeTokenExp = 0L
+                    return null
+                }
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string() ?: return null
                 val tr = JSONArray(body)

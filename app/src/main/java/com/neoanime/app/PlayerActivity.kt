@@ -578,6 +578,7 @@ class PlayerActivity : ComponentActivity() {
                     activeEngineStatus = "در حال بارگذاری با $label..."
                     updateSubToggleUi()
                     startSyncedSubtitleLoad(forceReload = true)
+                    mainHandler.post { captureAndTranslateFrame() }
                     Toast.makeText(this@PlayerActivity, "مترجم روی $label تنظیم شد", Toast.LENGTH_SHORT).show()
                     dialog.dismiss()
                 }
